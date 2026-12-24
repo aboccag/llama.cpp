@@ -1207,6 +1207,10 @@ struct ggml_backend_sched_split {
 };
 
 struct ggml_backend_sched {
+    // one-shot, see ggml_backend_sched_set_wait_event()
+    ggml_backend_t       wait_backend;
+    ggml_backend_event_t wait_event;
+
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
 
@@ -2417,6 +2421,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        // after the inputs, so that waiting for their copies does not wait for the event
+        if (sched->wait_event != NULL && sched->wait_backend == split_backend) {
+            ggml_backend_event_wait(split_backend, sched->wait_event);
+            sched->wait_event = NULL;
+        }
+
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
@@ -2760,6 +2770,12 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_copy = callback;
     sched->callback_copy_user_data = user_data;
+}
+
+void ggml_backend_sched_set_wait_event(ggml_backend_sched_t sched, ggml_backend_t backend, ggml_backend_event_t event) {
+    GGML_ASSERT(sched);
+    sched->wait_backend = backend;
+    sched->wait_event   = event;
 }
 
 void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data) {

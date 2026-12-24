@@ -404,6 +404,7 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 
     // Set a callback to be called when the compute buffers of a graph are being reallocated
+    GGML_API void ggml_backend_sched_set_wait_event(ggml_backend_sched_t sched, ggml_backend_t backend, ggml_backend_event_t event); // the next graph waits on the device for event before its first split on backend
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 
     //

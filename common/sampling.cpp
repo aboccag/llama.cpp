@@ -1,5 +1,7 @@
 #include "sampling.h"
 
+#include "../src/llama-ext.h" // staging API: llama_fetch_logits_ith
+
 #include "common.h"
 #include "fit.h"
 #include "log.h"
@@ -154,12 +156,18 @@ struct common_sampler {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
         } else {
-            const auto * logits = llama_get_logits_ith(ctx, idx);
-            GGML_ASSERT(logits != nullptr);
-            cur.resize(n_vocab);
-            for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
-                cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
-            }
+            set_logits_all(llama_get_logits_ith(ctx, idx), n_vocab);
+            return;
+        }
+
+        cur_p = { cur.data(), cur.size(), -1, false };
+    }
+
+    void set_logits_all(const float * logits, int n_vocab) {
+        GGML_ASSERT(logits != nullptr);
+        cur.resize(n_vocab);
+        for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+            cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
         }
 
         cur_p = { cur.data(), cur.size(), -1, false };
@@ -427,18 +435,6 @@ struct common_sampler * common_sampler_init(
         llama_sampler_chain_add(chain, smpl);
     }
 
-    if (grmr && params.backend_sampling) {
-        LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
-
-        params.backend_sampling = false;
-    }
-
-    if (rbudget && params.backend_sampling) {
-        LOG_WRN("%s: backend sampling is not compatible with reasoning budget, disabling\n", __func__);
-
-        params.backend_sampling = false;
-    }
-
     auto * result = new common_sampler {
         /* .params  = */ params,
         /* .grmr    = */ grmr,
@@ -464,6 +460,15 @@ void common_sampler_free(struct common_sampler * gsmpl) {
     llama_sampler_free(gsmpl->chain);
 
     delete gsmpl;
+}
+
+static bool grammar_accepts(struct llama_sampler * grmr, llama_token id) {
+    llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
+    llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
+
+    llama_sampler_apply(grmr, &single_token_data_array);
+
+    return single_token_data_array.data[0].logit != -INFINITY;
 }
 
 static bool grammar_should_apply(struct common_sampler * gsmpl) {
@@ -634,8 +639,32 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         if (id != LLAMA_TOKEN_NULL) {
             LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
 
-            GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
-            GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
+            // the backend samples without the grammar and the reasoning budget: check its token here,
+            // and only if it does not fit, get the logits from the device and sample again on the CPU
+            bool resample = rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING;
+
+            if (!resample && grammar_should_apply(gsmpl)) {
+                resample = grammar_first || !grammar_accepts(grmr, id);
+            }
+
+            if (resample) {
+                gsmpl->set_logits_all(llama_fetch_logits_ith(ctx, idx), llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))));
+
+                llama_sampler_apply(rbudget, &cur_p);
+
+                if (grammar_should_apply(gsmpl)) {
+                    llama_sampler_apply(grmr, &cur_p);
+                }
+
+                // the chain skips the samplers that run on the backend, so apply them one by one
+                for (int i = 0; i < llama_sampler_chain_n(chain); ++i) {
+                    llama_sampler_apply(llama_sampler_chain_get(chain, i), &cur_p);
+                }
+
+                GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
+
+                return cur_p.data[cur_p.selected].id;
+            }
 
             for (size_t i = 0; i < cur_p.size; ++i) {
                 if (cur_p.data[i].id == id) {
@@ -664,16 +693,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     }
 
     // check if it the sampled token fits the grammar (grammar-based rejection sampling)
-    {
-        llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
-        llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
-
-        llama_sampler_apply(grmr, &single_token_data_array);
-
-        const bool is_valid = single_token_data_array.data[0].logit != -INFINITY;
-        if (is_valid) {
-            return id;
-        }
+    if (grammar_accepts(grmr, id)) {
+        return id;
     }
 
     // resampling:

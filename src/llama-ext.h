@@ -134,6 +134,18 @@ struct llama_device_memory_data {
 // TODO: convert to C-style data structure
 using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data>;
 
+// with a backend sampler the logits stay on the device, this copies the logits of one output of the last decode to the host
+// call it before the next decode of the context, returns nullptr if the logits are not available
+LLAMA_API const float * llama_fetch_logits_ith(struct llama_context * ctx, int32_t i);
+
+// copy one row of the h_nextn device buffer of the state source context of ctx (see llama_set_ctx_state_src) to another one
+// without waiting for it, ordered after the last decode of both contexts
+LLAMA_API bool llama_copy_embeddings_nextn_row(struct llama_context * ctx, int64_t row_src, int64_t row_dst);
+
+// row >= 0: write the masked h_nextn rows of the next decodes to the h_nextn device buffer of the state source context
+// (see llama_set_ctx_state_src), from this row on, instead of host memory. rows n_batch + n_seq_max + s are free for this
+LLAMA_API bool llama_set_embeddings_nextn_out_row(struct llama_context * ctx, int32_t row);
+
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 

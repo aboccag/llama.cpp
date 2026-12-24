@@ -5091,7 +5091,8 @@ private:
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
+            // with speculative decoding wait after common_speculative_process(), it can queue its decode behind this one
+            if (ret == 0 && has_output && !spec) {
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -5156,9 +5157,6 @@ private:
             SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
 
             return false; // retry with the updated n_batch
-        } else {
-            // success, apply batch metrics
-            metrics_post_decode(off, batch.view.size(), has_output);
         }
 
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
@@ -5168,6 +5166,9 @@ private:
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
+                if (has_output) {
+                    llama_synchronize(ctx_tgt);
+                }
             });
 
             if (!ok) {
@@ -5177,6 +5178,10 @@ private:
                 throw std::runtime_error("failed to process speculative batch");
             }
         }
+
+        // success, apply batch metrics
+        // note: after common_speculative_process(), the context is synchronized there when there are outputs
+        metrics_post_decode(off, batch.view.size(), has_output);
 
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
         for (auto & slot : slots) {

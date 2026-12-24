@@ -1559,6 +1559,38 @@ float * llama_context::get_embeddings_layer_inp(uint32_t lid) {
     return embd_layer_inp[lid].data;
 }
 
+const float * llama_context::fetch_logits_ith(int32_t idx) {
+    output_reorder();
+
+    if (!logits.data) {
+        return nullptr;
+    }
+
+    try {
+        const int64_t row     = output_resolve_row(idx);
+        const int64_t n_vocab = model.vocab.n_tokens();
+
+        float * dst = logits.data + row*n_vocab;
+
+        const int64_t row_ub = row < (int64_t) logits_dev.rows.size() ? logits_dev.rows[row] - logits_dev.row0 : -1;
+        if (row_ub < 0) {
+            // copied during the decode
+            return dst;
+        }
+
+        if (!logits_dev.t || row_ub >= logits_dev.t->ne[1]) {
+            return nullptr;
+        }
+
+        ggml_backend_tensor_get(logits_dev.t, dst, row_ub*logits_dev.t->nb[1], n_vocab*sizeof(float));
+
+        return dst;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, idx, err.what());
+        return nullptr;
+    }
+}
+
 llama_token llama_context::get_sampled_token_ith(int32_t idx) {
     output_reorder();
 
@@ -1932,7 +1964,7 @@ bool llama_context::h_nextn_dev_alloc() {
     };
     ctx_h_nextn_dev.reset(ggml_init(params));
 
-    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max);
+    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + 2*cparams.n_seq_max);
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
     buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
@@ -1980,6 +2012,10 @@ bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) 
     } else {
         synchronize();
     }
+    // the reader can also copy rows, see copy_h_nextn_row()
+    if (ev_h_nextn_read_recorded) {
+        ggml_backend_event_synchronize(ev_h_nextn_read.get());
+    }
     ggml_backend_tensor_get(h_nextn_dev, out, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
     return true;
 }
@@ -1993,6 +2029,54 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
         ggml_backend_event_synchronize(ev_h_nextn_read.get());
     }
     ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+    return true;
+}
+
+// n_rows rows of a 2D tensor from row0 on
+static ggml_tensor tensor_rows(const ggml_tensor * t, int64_t row0, int64_t n_rows) {
+    ggml_tensor res = *t;
+    res.data  = (char *) t->data + row0*t->nb[1];
+    res.ne[1] = n_rows;
+    res.nb[2] = res.nb[3] = n_rows*t->nb[1];
+    return res;
+}
+
+bool llama_context::copy_h_nextn_row(int64_t row_src, int64_t row_dst) {
+    llama_context * state_src = cparams.ctx_state_src;
+    ggml_tensor   * dev       = supports_state_row() ? state_src->h_nextn_dev : nullptr;
+    if (dev == nullptr || row_src < 0 || row_dst < 0 || row_src >= dev->ne[1] || row_dst >= dev->ne[1]) {
+        return false;
+    }
+    if (row_src == row_dst) {
+        return true;
+    }
+
+    // on the queue of this context, after its reads of the old row, so that the source context is not held up
+    ggml_backend_t backend = backend_from_dev(state_src->h_nextn_dev_dev);
+    if (backend == nullptr) {
+        return false;
+    }
+    if (state_src->ev_h_nextn_written_recorded) {
+        ggml_backend_event_wait(backend, state_src->ev_h_nextn_written.get());
+    }
+
+    const ggml_tensor src = tensor_rows(dev, row_src, 1);
+    ggml_tensor       dst = tensor_rows(dev, row_dst, 1);
+
+    ggml_backend_tensor_copy_async(backend, backend, &src, &dst);
+
+    // the next decode of the source context overwrites row_src
+    ggml_backend_event_record(state_src->ev_h_nextn_read.get(), backend);
+    state_src->ev_h_nextn_read_recorded = true;
+
+    return true;
+}
+
+bool llama_context::set_h_nextn_out_row(int32_t row) {
+    if (row >= 0 && (!supports_state_row() || !cparams.embeddings_nextn_masked)) {
+        return false;
+    }
+    h_nextn_out_row = row;
     return true;
 }
 
@@ -2642,6 +2726,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
+    logits_dev.t = nullptr;
+    logits_dev.rows.clear();
+
     sched_reserve();
 
     bool did_optimize = false;
@@ -2732,7 +2819,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
         if (state_src->ev_h_nextn_written_recorded) {
-            ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            // with a small batch (spec-decode verify) the source is done soon: wait on the device, so that this graph is
+            // queued while the source still computes. not for long prompts, see the layer input buffer above
+            if (state_backend && !sched_child && n_tokens_all <= 64) {
+                ggml_backend_sched_set_wait_event(sched.get(), state_backend, state_src->ev_h_nextn_written.get());
+            } else {
+                ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            }
         } else {
             state_src->synchronize();
         }
@@ -2812,7 +2905,48 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        // with backend samplers they stay on the device, but the graph of the next ubatch overwrites them
+        const bool raw_logits = needs_raw_logits(ubatch, sampling.samplers) || n_outputs_prev + n_outputs < n_outputs_all;
+        if (logits.data && t_logits && n_outputs > 0 && !raw_logits) {
+            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+            GGML_ASSERT(backend_res != nullptr);
+            GGML_ASSERT(t_logits->type == GGML_TYPE_F32 && ggml_is_contiguous(t_logits));
+
+            auto * buft = ggml_backend_get_default_buffer_type(backend_res);
+
+            if (!logits_dev.t_buf || !ggml_are_same_shape(logits_dev.t_buf, t_logits) || ggml_backend_buffer_get_type(logits_dev.buf.get()) != buft) {
+                ggml_init_params ip = { ggml_tensor_overhead(), nullptr, /*.no_alloc =*/ true };
+
+                logits_dev.t_buf = nullptr;
+                logits_dev.ctx.reset(ggml_init(ip));
+
+                ggml_tensor * t = ggml_new_tensor(logits_dev.ctx.get(), t_logits->type, GGML_MAX_DIMS, t_logits->ne);
+                ggml_set_name(t, "logits_dev");
+
+                const size_t size = ggml_backend_buft_get_alloc_size(buft, t);
+
+                if (!logits_dev.buf || ggml_backend_buffer_get_type(logits_dev.buf.get()) != buft || ggml_backend_buffer_get_size(logits_dev.buf.get()) < size) {
+                    synchronize();
+                    logits_dev.buf.reset(ggml_backend_buft_alloc_buffer(buft, size));
+                    if (!logits_dev.buf) {
+                        throw std::runtime_error("failed to allocate the device logits buffer");
+                    }
+                }
+
+                ggml_backend_tensor_alloc(logits_dev.buf.get(), t, ggml_backend_buffer_get_base(logits_dev.buf.get()));
+                logits_dev.t_buf = t;
+            }
+
+            ggml_backend_tensor_copy_async(backend_res, backend_res, t_logits, logits_dev.t_buf);
+
+            logits_dev.t    = logits_dev.t_buf;
+            logits_dev.row0 = n_outputs_prev;
+            logits_dev.rows.resize(n_outputs_all);
+            for (int64_t i = 0; i < (int64_t) n_outputs_all; ++i) {
+                logits_dev.rows[i] = i;
+            }
+        }
+        if (logits.data && t_logits && n_outputs > 0 && raw_logits) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -2898,8 +3032,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const int64_t n_rows = masked ? n_outputs       : (int64_t) ubatch.n_tokens;
             const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
 
+            const bool to_state_src = h_nextn_out_row >= 0 && state_src != nullptr && masked;
+            if (to_state_src && t_h_nextn && n_rows > 0) {
+                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+                GGML_ASSERT(backend_h != nullptr);
+
+                ggml_tensor * dev = state_src->h_nextn_dev;
+                GGML_ASSERT(h_nextn_out_row + offset + n_rows <= dev->ne[1]);
+                GGML_ASSERT(ggml_nrows(t_h_nextn) == n_rows && t_h_nextn->type == dev->type && ggml_is_contiguous(t_h_nextn));
+
+                const ggml_tensor src = tensor_rows(t_h_nextn, 0, n_rows);
+                ggml_tensor       dst = tensor_rows(dev, h_nextn_out_row + offset, n_rows);
+
+                ggml_backend_tensor_copy_async(backend_h, backend_h, &src, &dst);
+            }
+
             // the device buffer replaces the host extraction, see build_h_nextn_dev()
-            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
+            if (!to_state_src && embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
                 ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
@@ -3225,6 +3374,10 @@ void llama_context::output_reorder() {
     for (size_t s = 0; s < output_swaps.size(); ++s) {
         const uint64_t i0 = output_swaps[s].i0;
         const uint64_t i1 = output_swaps[s].i1;
+
+        if (!logits_dev.rows.empty()) {
+            std::swap(logits_dev.rows[i0], logits_dev.rows[i1]);
+        }
 
         if (logits.size > 0) {
             for (uint64_t k = 0; k < n_vocab; k++) {
@@ -5195,6 +5348,12 @@ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
     return res;
 }
 
+const float * llama_fetch_logits_ith(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+
+    return ctx->fetch_logits_ith(i);
+}
+
 float * llama_get_embeddings(llama_context * ctx) {
     ctx->synchronize();
 
@@ -5237,6 +5396,14 @@ bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
     return ctx->set_h_nextn_rows(row0, n_rows, data);
+}
+
+bool llama_copy_embeddings_nextn_row(llama_context * ctx, int64_t row_src, int64_t row_dst) {
+    return ctx->copy_h_nextn_row(row_src, row_dst);
+}
+
+bool llama_set_embeddings_nextn_out_row(llama_context * ctx, int32_t row) {
+    return ctx->set_h_nextn_out_row(row);
 }
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {

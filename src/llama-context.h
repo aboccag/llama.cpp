@@ -100,6 +100,8 @@ struct llama_context {
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
 
     llama_token * get_sampled_tokens() const;
+    const float * fetch_logits_ith(int32_t idx);
+
     llama_token   get_sampled_token_ith(int32_t idx);
 
     float * get_sampled_logits_ith(int32_t idx);
@@ -136,6 +138,8 @@ struct llama_context {
     bool set_embeddings_nextn_dev(bool value);
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
+    bool copy_h_nextn_row(int64_t row_src, int64_t row_dst);
+    bool set_h_nextn_out_row(int32_t row);
 
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
@@ -429,6 +433,18 @@ private:
 
     std::vector<swap_info> output_swaps;
 
+    // logits of the last ubatch that were not copied to the host because every output has a backend sampler
+    struct {
+        // a copy, because a draft context can compute in the same buffers before the logits are read (see sched_shared_parent)
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+
+        ggml_tensor * t     = nullptr; // the copy, nullptr if there is none for the last decode
+        ggml_tensor * t_buf = nullptr; // the tensor in buf, kept between decodes
+        int64_t       row0  = 0;       // first output row of the ubatch
+        std::vector<int64_t> rows;    // output row -> row before output_reorder()
+    } logits_dev;
+
     ggml_backend_sched_ptr sched;
 
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
@@ -522,6 +538,8 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+
+    int32_t h_nextn_out_row = -1; // see llama_set_embeddings_nextn_out_row()
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
