@@ -214,6 +214,9 @@ struct ggml_cuda_concurrent_event {
 };
 
 struct ggml_cuda_stream_context {
+    // [TAG_FORK_REGIONS] start and end of the current region, created at the first use
+    cudaEvent_t fork_events[2] = {};
+
     std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> concurrent_events;
 
     void reset() {

@@ -26,6 +26,29 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
 // whether a mat-vec node can use the fused MMVQ path
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
 
+// [TAG_FORK_REGIONS] two consecutive runs of nodes that do not depend on each other and are computed at the same time on two streams
+// the marks are set in the flags of the nodes by graph_optimize, which also keeps all their tensors allocated until the end of the region
+enum ggml_cuda_fork_flag {
+    GGML_CUDA_FORK_FLAG_LANE0 = 1 << 28,
+    GGML_CUDA_FORK_FLAG_LANE1 = 1 << 29,
+    GGML_CUDA_FORK_FLAG_FIRST = 1 << 30, // first node of a region
+};
+
+static constexpr int GGML_CUDA_FORK_FLAG_LANES = GGML_CUDA_FORK_FLAG_LANE0 | GGML_CUDA_FORK_FLAG_LANE1;
+
+// the last node of the region of node i, or i if it is not in a region
+static inline int ggml_cuda_fork_region_last(const ggml_cgraph * cgraph, int i) {
+    if (cgraph->nodes[i]->flags & GGML_CUDA_FORK_FLAG_LANES) {
+        while (i + 1 < cgraph->n_nodes && (cgraph->nodes[i + 1]->flags & GGML_CUDA_FORK_FLAG_LANES) &&
+                !(cgraph->nodes[i + 1]->flags & GGML_CUDA_FORK_FLAG_FIRST)) {
+            ++i;
+        }
+    }
+    return i;
+}
+
+void ggml_cuda_fork_regions_mark(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+
 // try and fuse nodes starting at node i and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
 

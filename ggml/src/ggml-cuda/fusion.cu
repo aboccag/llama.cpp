@@ -26,6 +26,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <unordered_map>
+#include <unordered_set>
 
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
@@ -2999,7 +3000,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     return 0;
 }
 
+// [TAG_FORK_REGIONS] node ranges that are fused to one kernel, set by ggml_cuda_fusion_add_alloc_deps for ggml_cuda_fork_regions_mark
+static thread_local std::vector<std::pair<int, int>> fork_atomic;
+
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    fork_atomic.clear();
+
     auto add_alloc_deps = [&](size_t start, size_t last_node) {
 
         for (size_t i = start; i < last_node; ++i) {
@@ -3083,6 +3089,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 params->add_alloc_dep(
                     params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
             }
+            fork_atomic.emplace_back(i, i + match.node_count - 1);
             i += match.node_count - 1;
         }
 
@@ -3138,6 +3145,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                             ggml_cuda_should_use_topk_moe(node, logits, weights, ids)) {
 
                         add_alloc_deps(i, i + ops.size());
+                        fork_atomic.emplace_back(i, i + (int) ops.size() - 1);
                         i += ops.size() - 1;
                     }
                 }
@@ -3178,7 +3186,8 @@ static int64_t ggml_cuda_convert_row_size(const ggml_tensor * producer) {
 }
 
 ggml_tensor * ggml_cuda_convert_target(const ggml_backend_cuda_context & ctx, const ggml_tensor * producer) {
-    ggml_tensor * scratch = ctx.curr_stream_no == 0 && ggml_is_contiguous(producer) ? ggml_cuda_convert_scratch_any(producer) : nullptr;
+    GGML_UNUSED(ctx);
+    ggml_tensor * scratch = ggml_is_contiguous(producer) ? ggml_cuda_convert_scratch_any(producer) : nullptr;
     if (scratch == nullptr) {
         return nullptr;
     }
@@ -3186,7 +3195,8 @@ ggml_tensor * ggml_cuda_convert_target(const ggml_backend_cuda_context & ctx, co
 }
 
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
-    if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
+    GGML_UNUSED(ctx);
+    if (!ggml_is_contiguous(src1)) {
         return nullptr;
     }
 
@@ -3347,9 +3357,195 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         }
         // sized for the largest MMVQ batch, so the size does not depend on the batch size
         const size_t  nbytes  = (size_t) MMVQ_MAX_BATCH_SIZE * info.rows_ratio * ggml_cuda_convert_row_size(producer);
-        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.first >= 0 ? info.first : info.norm], cgraph->nodes[info.last]);
+        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.first >= 0 ? info.first : info.norm],
+                cgraph->nodes[ggml_cuda_fork_region_last(cgraph, info.last)]);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
+    }
+}
+
+// [TAG_FORK_REGIONS]
+void ggml_cuda_fork_regions_mark(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    static const int  min_gain = [] { const char * env = getenv("GGML_CUDA_FORK"); return env ? atoi(env) : 0; }();
+    static const bool debug    = getenv("GGML_CUDA_FORK_DEBUG") != nullptr;
+
+    const int n = cgraph->n_nodes;
+    for (int i = 0; i < n; ++i) {
+        cgraph->nodes[i]->flags &= ~(GGML_CUDA_FORK_FLAG_LANES | GGML_CUDA_FORK_FLAG_FIRST);
+    }
+    if (min_gain <= 0) {
+        return;
+    }
+
+    const auto root = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+    const auto skip = [](const ggml_tensor * t) { return ggml_cuda_is_view_or_noop(t); };
+
+    // rough time in units of 0.1 us: 1 us for each node that starts a kernel and the time to read the weights at 500 GB/s
+    const auto cost = [&](const ggml_tensor * t) -> int {
+        if (skip(t)) {
+            return 0;
+        }
+        if (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) {
+            size_t nbytes = ggml_nbytes(t->src[0]);
+            if (t->op == GGML_OP_MUL_MAT_ID) {
+                nbytes = nbytes/t->src[0]->ne[2]*t->src[2]->ne[0];
+            }
+            return 10 + (int) (nbytes/50000);
+        }
+        return 5;
+    };
+
+    // memory that a run of nodes reads and writes, by the tensor that owns it
+    struct access {
+        std::unordered_set<const ggml_tensor *> rd;
+        std::unordered_set<const ggml_tensor *> wr;
+    };
+    const auto add = [&](access & acc, const ggml_tensor * t) {
+        if (skip(t)) {
+            return;
+        }
+        acc.wr.insert(root(t));
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (t->src[s]) {
+                acc.rd.insert(root(t->src[s]));
+            }
+        }
+    };
+    const auto independent = [&](const access & acc, const ggml_tensor * t) {
+        if (skip(t)) {
+            return true;
+        }
+        if (acc.wr.count(root(t)) || acc.rd.count(root(t))) {
+            return false;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (t->src[s] && acc.wr.count(root(t->src[s]))) {
+                return false;
+            }
+        }
+        return true;
+    };
+    // nodes that the backend handles in a special way, a region must not contain them
+    const auto barrier = [](const ggml_tensor * t) {
+        return (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || t->op == GGML_OP_CUSTOM || t->op == GGML_OP_MAP_CUSTOM1;
+    };
+
+    // cut[i]: a region can start or end before node i without splitting a fused kernel
+    std::vector<bool> cut(n + 1, true);
+    for (int i = 0; i < n; ++i) {
+        const ggml_tensor * glu = cgraph->nodes[i];
+        if (glu->op != GGML_OP_GLU || !glu->src[1]) {
+            continue;
+        }
+        int first = i;
+        for (int j = i - 1; j >= 0 && j >= i - 8; --j) {
+            if (cgraph->nodes[j] == glu->src[0] || cgraph->nodes[j] == glu->src[1]) {
+                first = j;
+            }
+        }
+        fork_atomic.emplace_back(first, i);
+    }
+    // SIGMOID -> MUL -> ADD of the shared expert
+    for (int i = 0; i + 2 < n; ++i) {
+        const ggml_tensor * gate = cgraph->nodes[i];
+        const ggml_tensor * mul  = cgraph->nodes[i + 1];
+        const ggml_tensor * sum  = cgraph->nodes[i + 2];
+        if (gate->op == GGML_OP_UNARY && mul->op == GGML_OP_MUL && sum->op == GGML_OP_ADD &&
+                (mul->src[0] == gate || mul->src[1] == gate) && (sum->src[0] == mul || sum->src[1] == mul)) {
+            fork_atomic.emplace_back(i, i + 2);
+        }
+    }
+    for (const auto & [first, last] : fork_atomic) {
+        for (int i = first + 1; i <= last; ++i) {
+            cut[i] = false;
+        }
+    }
+
+    constexpr int max_nodes = 96;
+
+    int beg = 0; // first node that is not in a region yet
+    for (int b0 = 1; b0 < n; ++b0) {
+        if (skip(cgraph->nodes[b0]) || barrier(cgraph->nodes[b0]) || !cut[b0]) {
+            continue;
+        }
+
+        // the longest run before b0 that b0 does not depend on
+        // most nodes stop at the node before them, so this check has to be cheap
+        const ggml_tensor * node_b = cgraph->nodes[b0];
+        const ggml_tensor * root_b = root(node_b);
+        const auto independent_b = [&](const ggml_tensor * t) {
+            if (skip(t)) {
+                return true;
+            }
+            const ggml_tensor * root_t = root(t);
+            if (root_t == root_b) {
+                return false;
+            }
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if ((node_b->src[s] && root(node_b->src[s]) == root_t) || (t->src[s] && root(t->src[s]) == root_b)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        int a0     = b0;
+        int cost_a = 0;
+        while (a0 > beg && b0 - a0 < max_nodes && !barrier(cgraph->nodes[a0 - 1]) && independent_b(cgraph->nodes[a0 - 1])) {
+            --a0;
+            cost_a += cost(cgraph->nodes[a0]);
+        }
+        // start at a node that is computed
+        while (a0 < b0 && (skip(cgraph->nodes[a0]) || !cut[a0])) {
+            cost_a -= cost(cgraph->nodes[a0]);
+            ++a0;
+        }
+        if (cost_a < min_gain) {
+            continue;
+        }
+
+        access acc_a;
+        for (int i = a0; i < b0; ++i) {
+            add(acc_a, cgraph->nodes[i]);
+        }
+
+        int b1     = b0;
+        int cost_b = 0;
+        while (b1 < n && b1 - b0 < max_nodes && !barrier(cgraph->nodes[b1]) && independent(acc_a, cgraph->nodes[b1])) {
+            cost_b += cost(cgraph->nodes[b1]);
+            ++b1;
+        }
+        // the views at the end belong to the nodes after the region
+        while (b1 > b0 && (skip(cgraph->nodes[b1 - 1]) || !cut[b1])) {
+            --b1;
+            cost_b -= cost(cgraph->nodes[b1]);
+        }
+        // the join needs a node
+        if (cost_b < min_gain || b1 >= n) {
+            continue;
+        }
+
+        if (debug) {
+            fprintf(stderr, "fork region: [%s %s .. %s] (%d) || [%s %s .. %s] (%d) join %s\n",
+                    ggml_op_name(cgraph->nodes[a0]->op), cgraph->nodes[a0]->name, cgraph->nodes[b0 - 1]->name, cost_a,
+                    ggml_op_name(cgraph->nodes[b0]->op), cgraph->nodes[b0]->name, cgraph->nodes[b1 - 1]->name, cost_b, cgraph->nodes[b1]->name);
+        }
+
+        ggml_tensor * last = cgraph->nodes[b1 - 1];
+        for (int i = a0; i < b1; ++i) {
+            ggml_tensor * node = cgraph->nodes[i];
+            node->flags |= i < b0 ? GGML_CUDA_FORK_FLAG_LANE0 : GGML_CUDA_FORK_FLAG_LANE1;
+            // the allocator frees memory in the order of the nodes, so nothing of the region can be freed before its end
+            params->add_alloc_dep(params->user_data, node, last);
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (node->src[s]) {
+                    params->add_alloc_dep(params->user_data, node->src[s], last);
+                }
+            }
+        }
+        cgraph->nodes[a0]->flags |= GGML_CUDA_FORK_FLAG_FIRST;
+
+        beg = b1;
+        b0  = b1;
     }
 }
 

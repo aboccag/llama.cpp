@@ -1029,6 +1029,11 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    for (cudaEvent_t event : concurrent_stream_context->fork_events) {
+        if (event != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(event));
+        }
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -2805,12 +2810,23 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            // [TAG_FORK_REGIONS]
+            bool fork_active = false;
+            cudaEvent_t * fork_events = cuda_ctx->stream_context().fork_events;
+
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
+
+                if (fork_active && (!(node->flags & GGML_CUDA_FORK_FLAG_LANES) || (node->flags & GGML_CUDA_FORK_FLAG_FIRST))) {
+                    cuda_ctx->curr_stream_no = 0;
+                    CUDA_CHECK(cudaEventRecord(fork_events[1], cuda_ctx->stream(cuda_ctx->device, 1)));
+                    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), fork_events[1]));
+                    fork_active = false;
+                }
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
-                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
+                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !fork_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_cur = std::min(chunk_size, 4*chunk_cur);
@@ -2849,6 +2865,26 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 prev_i = i;
 
+                static const bool fork_serial = ggml_cuda_env_int("GGML_CUDA_FORK_SERIAL", 0) != 0;
+                if ((node->flags & GGML_CUDA_FORK_FLAG_FIRST) && !fork_serial && !ggml_cuda_internal_async_open(*cuda_ctx)) {
+                    for (int e = 0; e < 2; ++e) {
+                        if (!fork_events[e]) {
+                            CUDA_CHECK(cudaEventCreateWithFlags(&fork_events[e], cudaEventDisableTiming));
+                        }
+                    }
+                    if (!cuda_ctx->streams[cuda_ctx->device][1]) {
+                        // the kernels of the second lane are short, let them start before the rest of a long kernel of the first lane
+                        static const int priority = ggml_cuda_env_int("GGML_CUDA_FORK_PRIORITY", -1);
+                        CUDA_CHECK(cudaStreamCreateWithPriority(&cuda_ctx->streams[cuda_ctx->device][1], cudaStreamNonBlocking, priority));
+                    }
+                    CUDA_CHECK(cudaEventRecord(fork_events[0], cuda_ctx->stream()));
+                    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(cuda_ctx->device, 1), fork_events[0]));
+                    fork_active = true;
+                }
+                if (fork_active) {
+                    cuda_ctx->curr_stream_no = node->flags & GGML_CUDA_FORK_FLAG_LANE1 ? 1 : 0;
+                }
+
                 if (ggml_cuda_is_view_or_noop(node)) {
                     continue;
                 }
@@ -2859,7 +2895,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                // a fused group must not cross the start, the middle or the end of a region
+                ggml_cgraph cgraph_fuse = *cgraph;
+                {
+                    const int lanes = node->flags & GGML_CUDA_FORK_FLAG_LANES;
+                    int end = i + 1;
+                    while (end < cgraph->n_nodes && (cgraph->nodes[end]->flags & GGML_CUDA_FORK_FLAG_LANES) == lanes &&
+                            !(cgraph->nodes[end]->flags & GGML_CUDA_FORK_FLAG_FIRST) && end - i < 256) {
+                        ++end;
+                    }
+                    cgraph_fuse.n_nodes = end - i < 256 ? end : cgraph->n_nodes;
+                }
+
+                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, &cgraph_fuse, i);
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
@@ -3067,6 +3115,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
         // the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
         if (!ggml_cuda_graph_opt_enabled()) {
+            // the nodes are in their final order here, and the scratches have to outlive the regions
+            ggml_cuda_fork_regions_mark(cgraph, params);
             ggml_cuda_convert_add_scratch(cgraph, params);
         }
     }
