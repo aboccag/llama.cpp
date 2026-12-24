@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
+#include <numeric>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -1625,10 +1626,22 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = params.mctx ? static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn() : nullptr;
-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        return data ? data->ne[1] == params.ubatch.n_tokens
+                    : rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
     }
 
-    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    // the table is in host memory: gather its rows in the type of the file and expand them where the graph runs,
+    // e.g. 7 times fewer bytes to a GPU than F32 rows with a 4.5 bit table
+    static bool gather_on_host(const llama_model & model) {
+        const ggml_tensor * ple = model.per_layer_tok_embd;
+        const int64_t       n   = ple->ne[0] * model.hparams.ple_n_heads;
+        // some CUDA kernels need whole blocks of 256 values
+        return ple->buffer != nullptr && ple->data != nullptr && ggml_backend_buffer_is_host(ple->buffer) && ggml_is_quantized(ple->type) &&
+            n % 256 == 0 && ple->nb[1] == ggml_row_size(ple->type, ple->ne[0]) && ggml_row_size(ple->type, n) == ple->nb[1] * model.hparams.ple_n_heads;
+    }
+
+    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens], or [n_tokens] = 0, 1, .. with data
+    ggml_tensor * data = nullptr;   // the gathered rows [ple_head_dim * ple_n_heads, n_tokens] in the type of the table, see gather_on_host()
 
     const llama_model & model;
 
@@ -1637,6 +1650,7 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<uint8_t>     buf;
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1721,6 +1735,20 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    if (data) {
+        const ggml_tensor * ple      = model.per_layer_tok_embd;
+        const size_t        row_size = ple->nb[1];
+        buf.resize(idx.size()*row_size);
+        for (size_t i = 0; i < idx.size(); ++i) {
+            GGML_ASSERT(idx[i] >= 0 && idx[i] < ple->ne[1]);
+            memcpy(buf.data() + i*row_size, (const char *) ple->data + idx[i]*row_size, row_size);
+        }
+        ggml_backend_tensor_set(data, buf.data(), 0, buf.size());
+
+        idx.resize(n_tokens);
+        std::iota(idx.begin(), idx.end(), 0);
+    }
+
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
 }
 
@@ -1772,13 +1800,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb ? mctx_hyb->get_attn() : nullptr);
 
-    ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
+    const bool on_host = llm_graph_input_qwen4exp_ple::gather_on_host(model);
+    if (on_host) {
+        ple_inp->data = ggml_new_tensor_2d(ctx0, model.per_layer_tok_embd->type, hparams.ple_head_dim * n_heads, n_tokens);
+        ggml_set_input(ple_inp->data);
+    }
+    ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, on_host ? n_tokens : n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
-    ggml_tensor * rows = ple_inp->rows;
+    ggml_tensor * rows  = ple_inp->rows;
+    ggml_tensor * table = on_host ? ple_inp->data : model.per_layer_tok_embd;
     res->add_input(std::move(ple_inp));
 
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    ggml_tensor * emb = ggml_get_rows(ctx0, table, rows);
     if (model.per_layer_tok_embd_s) {
         emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
     }
