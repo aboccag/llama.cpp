@@ -1179,6 +1179,9 @@ private:
 
     common_speculative_init_result_ptr spec_init;
 
+    // env: LLAMA_CKPT_DEVICE_MAX - number of context checkpoints that are kept on the device and written to the host in the background
+    std::unique_ptr<common_state_transfer_pool> ckpt_pool;
+
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
@@ -1253,6 +1256,8 @@ private:
 
     void destroy() {
         flush_prompt_cache();
+
+        ckpt_pool.reset();
 
         spec.reset();
         spec_init.reset();
@@ -1805,6 +1810,12 @@ private:
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
         if (params_base.n_ctx_checkpoints > 0) {
+            const char * env = getenv("LLAMA_CKPT_DEVICE_MAX");
+            const int n_device = env ? atoi(env) : 0;
+            if (n_device > 0) {
+                ckpt_pool = std::make_unique<common_state_transfer_pool>(n_device);
+                SRV_INF("keeping up to %d context checkpoints on the device\n", n_device);
+            }
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
         } else {
@@ -3030,7 +3041,15 @@ private:
             }
         }
 
-        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        std::shared_ptr<common_prompt_checkpoint> ckpt;
+
+        bool is_async = false;
+        if (ckpt_pool) {
+            ckpt = common_prompt_checkpoint::create_async(*ckpt_pool, ctx_tgt, ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, is_async);
+        }
+        if (!is_async) {
+            ckpt = std::make_shared<common_prompt_checkpoint>();
+        }
         auto & cur = *ckpt;
 
         cur.id_task = id_task;
@@ -3040,8 +3059,10 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (!is_async) {
+            cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
@@ -3110,6 +3131,7 @@ private:
         ckpt_write(ofs, &count,   sizeof(count),   n_written);
         for (const auto & ckpt : slot.prompt.checkpoints) {
             const auto & cur = *ckpt;
+            cur.wait();
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
@@ -3857,6 +3879,10 @@ private:
                 }
             }
 
+            if (ckpt_pool) {
+                ckpt_pool->set_busy(!all_idle);
+            }
+
             if (all_idle) {
                 SRV_TRC("%s", "all slots are idle\n");
 
@@ -4258,7 +4284,8 @@ private:
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
 
-                    ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    // short-lived and never saved to a file, so the tensor data can stay on the device
+                    ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -5395,7 +5422,7 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
-                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
 
                         if (slot.ctx_dft) {
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));

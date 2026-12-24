@@ -971,6 +971,35 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // Self-contained copy of a sequence state that lives in device buffers.
+    // Unlike LLAMA_STATE_SEQ_FLAGS_ON_DEVICE, any number of them can exist at the same time.
+    struct llama_state_seq_snapshot;
+
+    // returns NULL on failure, e.g. when the device memory is exhausted
+    LLAMA_API struct llama_state_seq_snapshot * llama_state_seq_snapshot_init(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+           llama_state_seq_flags   flags);
+
+    LLAMA_API void llama_state_seq_snapshot_free(struct llama_state_seq_snapshot * snap);
+
+    // size of the equivalent host state, same format as llama_state_seq_get_data_ext() without the ON_DEVICE flag
+    LLAMA_API size_t llama_state_seq_snapshot_size(const struct llama_state_seq_snapshot * snap);
+
+    // copy the bytes [offset, offset + size) of the equivalent host state
+    // does not use the context, so it can run in another thread while the context is decoding
+    LLAMA_API void llama_state_seq_snapshot_get(
+            const struct llama_state_seq_snapshot * snap,
+                                          uint8_t * dst,
+                                           size_t   offset,
+                                           size_t   size);
+
+    LLAMA_API bool llama_state_seq_snapshot_restore(
+                           struct llama_context * ctx,
+            const struct llama_state_seq_snapshot * snap,
+                                     llama_seq_id   dest_seq_id,
+                            llama_state_seq_flags   flags);
+
     //
     // Decoding
     //

@@ -42,6 +42,22 @@ struct llama_memory_buffer {
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
+struct llama_state_seq_snapshot {
+    // the host state without the tensor data
+    std::vector<uint8_t> meta;
+
+    llama_memory_buffers mbufs;
+
+    // where the data of each tensor goes in the host state
+    struct chunk {
+        size_t        meta_offset;
+        ggml_tensor * tensor;
+    };
+    std::vector<chunk> chunks;
+
+    bool failed = false;
+};
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -182,6 +198,9 @@ struct llama_context {
     size_t state_get_size();
     size_t state_get_data(      uint8_t * dst, size_t size);
     size_t state_set_data(const uint8_t * src, size_t size);
+
+    llama_state_seq_snapshot * state_seq_snapshot_init(llama_seq_id seq_id, llama_state_seq_flags flags);
+    bool state_seq_snapshot_restore(const llama_state_seq_snapshot & snap, llama_seq_id seq_id, llama_state_seq_flags flags);
 
     size_t state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags);
 

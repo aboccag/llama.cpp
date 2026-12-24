@@ -4224,7 +4224,8 @@ private:
 
 class llama_io_write_device : public llama_io_write_i {
 public:
-    llama_io_write_device(uint8_t * p, size_t len, llama_memory_buffers & mbufs) : ptr(p), buf_size(len), mbufs(mbufs)  {
+    llama_io_write_device(uint8_t * p, size_t len, llama_memory_buffers & mbufs, llama_state_seq_snapshot * snap = nullptr)
+        : ptr(p), buf_size(len), mbufs(mbufs), base(p), snap(snap) {
     }
 
     ~llama_io_write_device() {
@@ -4260,6 +4261,10 @@ public:
 
             mbuf.org.push_back(ggml_view_1d      (mbuf.ctx.get(), winfo.tensor, n, winfo.offset));
             mbuf.cpy.push_back(ggml_new_tensor_1d(mbuf.ctx.get(), winfo.tensor->type, n));
+
+            if (snap) {
+                snap->chunks.push_back({ (size_t) (winfo.ptr - base), mbuf.cpy.back() });
+            }
         }
 
         for (auto & [buft, mbuf] : mbufs_new) {
@@ -4294,7 +4299,12 @@ public:
 
                     mbuf_cur.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), buft));
 
-                    LLAMA_LOG_INFO("%s: allocated '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
+                    if (snap && !mbuf_cur.buf) {
+                        snap->failed = true;
+                        return;
+                    }
+
+                    LLAMA_LOG_DEBUG("%s: allocated '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
                 } else {
                     //LLAMA_LOG_INFO("%s: reallocating tensors in '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
 
@@ -4353,6 +4363,9 @@ private:
     std::vector<write_info> winfos;
 
     llama_memory_buffers & mbufs;
+
+    const uint8_t * base;
+    llama_state_seq_snapshot * snap;
 };
 
 class llama_io_read_device : public llama_io_read_i {
@@ -4571,6 +4584,59 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
 }
 
 static constexpr uint32_t io_magic = 0xaf143cd8;
+
+llama_state_seq_snapshot * llama_context::state_seq_snapshot_init(llama_seq_id seq_id, llama_state_seq_flags flags) {
+    flags |= LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+
+    const size_t size = state_seq_get_size(seq_id, flags);
+    if (size == 0) {
+        return nullptr;
+    }
+
+    auto snap = std::make_unique<llama_state_seq_snapshot>();
+    snap->meta.resize(size);
+
+    size_t n_written = 0;
+    try {
+        // the tensors are copied when the io is destroyed
+        llama_io_write_device io(snap->meta.data(), size, snap->mbufs, snap.get());
+        io.write(&io_magic, sizeof(io_magic));
+        io.write(&seq_id, sizeof(seq_id));
+
+        n_written = state_seq_write_data(io, seq_id, flags);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
+        return nullptr;
+    }
+
+    if (n_written != size || snap->failed) {
+        LLAMA_LOG_WARN("%s: could not keep the state of seq_id %d on the device\n", __func__, seq_id);
+        return nullptr;
+    }
+
+    return snap.release();
+}
+
+bool llama_context::state_seq_snapshot_restore(const llama_state_seq_snapshot & snap, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    llama_io_read_device io(snap.meta.data(), snap.meta.size(), snap.mbufs);
+
+    try {
+        uint32_t magic_read;
+        io.read(&magic_read, sizeof(magic_read));
+        if (io_magic != magic_read) {
+            throw std::runtime_error("wrong sequence state magic");
+        }
+
+        llama_seq_id seq_id_read;
+        io.read(&seq_id_read, sizeof(seq_id_read));
+
+        return state_seq_read_data(io, seq_id, flags | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) == snap.meta.size();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
+        io.discard();
+        return false;
+    }
+}
 
 size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags) {
     llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
@@ -5811,6 +5877,67 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
+llama_state_seq_snapshot * llama_state_seq_snapshot_init(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    ctx->synchronize();
+
+    return ctx->state_seq_snapshot_init(seq_id, flags);
+}
+
+void llama_state_seq_snapshot_free(llama_state_seq_snapshot * snap) {
+    delete snap;
+}
+
+size_t llama_state_seq_snapshot_size(const llama_state_seq_snapshot * snap) {
+    size_t res = snap->meta.size();
+    for (const auto & chunk : snap->chunks) {
+        res += ggml_nbytes(chunk.tensor);
+    }
+    return res;
+}
+
+void llama_state_seq_snapshot_get(const llama_state_seq_snapshot * snap, uint8_t * dst, size_t offset, size_t size) {
+    const size_t end = offset + size;
+
+    // walk the host state: the meta data interleaved with the tensor data
+    size_t pos      = 0;
+    size_t meta_pos = 0;
+
+    const auto range = [&](size_t len, const auto & copy) {
+        const size_t beg_cur = std::max(pos, offset);
+        const size_t end_cur = std::min(pos + len, end);
+        if (beg_cur < end_cur) {
+            copy(dst + (beg_cur - offset), beg_cur - pos, end_cur - beg_cur);
+        }
+        pos += len;
+    };
+
+    const auto range_meta = [&](size_t meta_end) {
+        range(meta_end - meta_pos, [&](uint8_t * out, size_t off, size_t len) {
+            memcpy(out, snap->meta.data() + meta_pos + off, len);
+        });
+        meta_pos = meta_end;
+    };
+
+    for (const auto & chunk : snap->chunks) {
+        if (pos >= end) {
+            return;
+        }
+        range_meta(chunk.meta_offset);
+        range(ggml_nbytes(chunk.tensor), [&](uint8_t * out, size_t off, size_t len) {
+            ggml_backend_tensor_get(chunk.tensor, out, off, len);
+        });
+    }
+    range_meta(snap->meta.size());
+
+    GGML_ASSERT(end <= pos);
+}
+
+bool llama_state_seq_snapshot_restore(llama_context * ctx, const llama_state_seq_snapshot * snap, llama_seq_id dest_seq_id, llama_state_seq_flags flags) {
+    ctx->synchronize();
+
+    return ctx->state_seq_snapshot_restore(*snap, dest_seq_id, flags);
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {

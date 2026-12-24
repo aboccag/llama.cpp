@@ -14,6 +14,12 @@
 #include "speculative.h"
 #include "unicode.h"
 
+#include <atomic>
+#include <utility>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <algorithm>
 #include <cinttypes>
 #include <climits>
@@ -2966,6 +2972,208 @@ bool common_prompt_batch_decode(
     return true;
 }
 
+struct common_state_transfer {
+    using snapshot_ptr = std::unique_ptr<llama_state_seq_snapshot, decltype(&llama_state_seq_snapshot_free)>;
+
+    std::mutex              mutex;
+    std::condition_variable cv;
+
+    snapshot_ptr snap_tgt { nullptr, llama_state_seq_snapshot_free };
+    snapshot_ptr snap_dft { nullptr, llama_state_seq_snapshot_free };
+
+    uint8_t * dst_tgt = nullptr;
+    uint8_t * dst_dft = nullptr;
+
+    bool              started = false;
+    bool              done    = false;
+    std::atomic<bool> cancel { false };
+
+    // returns false if another thread is responsible for the transfer
+    bool start() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return !std::exchange(started, true);
+    }
+
+    void run() {
+        // small pieces, so that the transfers of the generation do not have to wait
+        constexpr size_t n_piece = 512*1024;
+
+        const auto copy = [&](const llama_state_seq_snapshot * snap, uint8_t * dst) {
+            const size_t size = snap ? llama_state_seq_snapshot_size(snap) : 0;
+            for (size_t i = 0; i < size && !cancel; i += n_piece) {
+                llama_state_seq_snapshot_get(snap, dst + i, i, std::min(n_piece, size - i));
+            }
+        };
+        copy(snap_tgt.get(), dst_tgt);
+        copy(snap_dft.get(), dst_dft);
+
+        std::lock_guard<std::mutex> lock(mutex);
+        done = true;
+        cv.notify_all();
+    }
+
+    void wait() {
+        // do not wait for the thread if it did not get to this transfer yet
+        if (start()) {
+            run();
+            return;
+        }
+
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [&] { return done; });
+    }
+
+    // only valid when done
+    void release() {
+        snap_tgt.reset();
+        snap_dft.reset();
+    }
+};
+
+struct common_state_transfer_pool::impl {
+    const size_t n_max;
+
+    std::mutex              mutex;
+    std::condition_variable cv;
+    bool                    stop = false;
+    bool                    busy = false;
+
+    std::deque<std::weak_ptr<common_state_transfer>>   queue;  // not transferred yet
+    std::deque<std::weak_ptr<common_state_transfer>>   device; // on the device, oldest first
+
+    std::thread thread;
+
+    explicit impl(size_t n_max) : n_max(n_max) {
+        thread = std::thread([this] {
+            while (true) {
+                std::shared_ptr<common_state_transfer> cur;
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    // the generation needs the bus, so when busy only make sure that there is room for new checkpoints
+                    // most of the checkpoints are replaced before they are ever transferred
+                    cv.wait(lock, [&] {
+                        prune(queue);
+                        return stop || queue.size() > (busy ? this->n_max/2 : 0);
+                    });
+                    if (stop) {
+                        return;
+                    }
+                    cur = queue.front().lock();
+                    queue.pop_front();
+                }
+                if (cur && cur->start()) {
+                    cur->run();
+                }
+            }
+        });
+    }
+
+    ~impl() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cv.notify_all();
+        thread.join();
+
+        shrink(0);
+    }
+
+    static void prune(std::deque<std::weak_ptr<common_state_transfer>> & list) {
+        list.erase(std::remove_if(list.begin(), list.end(), [](const auto & cur) { return cur.expired(); }), list.end());
+    }
+
+    // the snapshots are only created, restored and released by the thread that owns the pool
+    void shrink(size_t n) {
+        prune(device);
+
+        while (device.size() > n) {
+            if (auto cur = device.front().lock()) {
+                cur->wait();
+                cur->release();
+            }
+            device.pop_front();
+        }
+    }
+
+    void push(const std::shared_ptr<common_state_transfer> & cur) {
+        device.push_back(cur);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            queue.push_back(cur);
+        }
+        cv.notify_all();
+    }
+};
+
+common_state_transfer_pool::common_state_transfer_pool(size_t n_max) : pimpl(std::make_unique<impl>(n_max)) {
+}
+
+common_state_transfer_pool::~common_state_transfer_pool() = default;
+
+void common_state_transfer_pool::set_busy(bool busy) {
+    {
+        std::lock_guard<std::mutex> lock(pimpl->mutex);
+        if (pimpl->busy == busy) {
+            return;
+        }
+        pimpl->busy = busy;
+    }
+    pimpl->cv.notify_all();
+}
+
+std::shared_ptr<common_prompt_checkpoint> common_prompt_checkpoint::create_async(
+        common_state_transfer_pool & pool,
+        llama_context * ctx_tgt,
+        llama_context * ctx_dft,
+        llama_seq_id seq_id,
+        llama_state_seq_flags flags,
+        bool & ok) {
+    // the transfer writes to the checkpoint, so stop it first
+    std::shared_ptr<common_prompt_checkpoint> res(new common_prompt_checkpoint(), [](common_prompt_checkpoint * ckpt) {
+        if (ckpt->transfer) {
+            ckpt->transfer->cancel = true;
+            ckpt->transfer->wait();
+        }
+        delete ckpt;
+    });
+
+    ok = false;
+
+    pool.pimpl->shrink(pool.pimpl->n_max - 1);
+
+    auto cur = std::make_shared<common_state_transfer>();
+
+    cur->snap_tgt.reset(llama_state_seq_snapshot_init(ctx_tgt, seq_id, flags));
+    if (!cur->snap_tgt) {
+        return res;
+    }
+    if (ctx_dft) {
+        cur->snap_dft.reset(llama_state_seq_snapshot_init(ctx_dft, seq_id, flags));
+        if (!cur->snap_dft) {
+            return res;
+        }
+        res->data_dft.resize(llama_state_seq_snapshot_size(cur->snap_dft.get()));
+    }
+    res->data_tgt.resize(llama_state_seq_snapshot_size(cur->snap_tgt.get()));
+
+    cur->dst_tgt = res->data_tgt.data();
+    cur->dst_dft = res->data_dft.data();
+
+    res->transfer = cur;
+    pool.pimpl->push(cur);
+
+    ok = true;
+
+    return res;
+}
+
+void common_prompt_checkpoint::wait() const {
+    if (transfer) {
+        transfer->wait();
+    }
+}
+
 size_t common_prompt_checkpoint::size() const {
     return data_tgt.size() + data_dft.size() + data_spec.size();
 }
@@ -3042,6 +3250,12 @@ bool common_prompt_checkpoint::load_tgt(
         return true;
     }
 
+    if (transfer && transfer->snap_tgt) {
+        return llama_state_seq_snapshot_restore(ctx, transfer->snap_tgt.get(), seq_id, flags);
+    }
+
+    wait();
+
     const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags);
     return n == data_tgt.size();
 }
@@ -3057,6 +3271,12 @@ bool common_prompt_checkpoint::load_dft(
     if (data_dft.empty()) {
         return true;
     }
+
+    if (transfer && transfer->snap_dft) {
+        return llama_state_seq_snapshot_restore(ctx, transfer->snap_dft.get(), seq_id, flags);
+    }
+
+    wait();
 
     const size_t n = llama_state_seq_set_data_ext(ctx, data_dft.data(), data_dft.size(), seq_id, flags);
     return n == data_dft.size();

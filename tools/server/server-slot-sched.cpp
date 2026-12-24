@@ -395,6 +395,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
             ckpt_header.n_tokens  = ckpt->n_tokens;
             ckpt_header.pos_min   = ckpt->pos_min;
             ckpt_header.pos_max   = ckpt->pos_max;
+            ckpt->wait();
             ckpt_header.size_tgt  = ckpt->data_tgt.size();
             ckpt_header.size_dft  = ckpt->data_dft.size();
             ckpt_header.size_spec = ckpt->data_spec.size();

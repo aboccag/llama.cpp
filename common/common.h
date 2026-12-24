@@ -1407,6 +1407,21 @@ struct common_no_init_allocator : std::allocator<T> {
 // sequence state data, filled by llama_state_seq_get_data_ext()
 using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
 
+// a state that was copied on the device and is transferred to the host in the background
+struct common_state_transfer;
+
+// keeps the last checkpoints on the device and transfers them to the host in a thread
+struct common_state_transfer_pool {
+    explicit common_state_transfer_pool(size_t n_max);
+    ~common_state_transfer_pool();
+
+    // the transfers are postponed as long as possible while busy
+    void set_busy(bool busy);
+
+    struct impl;
+    std::unique_ptr<impl> pimpl;
+};
+
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 
@@ -1422,6 +1437,21 @@ struct common_prompt_checkpoint {
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)
     std::vector<uint8_t> data_spec;
+
+    // (optional) pending transfer of data_tgt and data_dft, see create_async()
+    std::shared_ptr<common_state_transfer> transfer;
+
+    // new checkpoint whose data is filled in the background. ok is set to false if the device copy is not possible
+    static std::shared_ptr<common_prompt_checkpoint> create_async(
+            common_state_transfer_pool & pool,
+            llama_context * ctx_tgt,
+            llama_context * ctx_dft,
+            llama_seq_id seq_id,
+            llama_state_seq_flags flags,
+            bool & ok);
+
+    // must be called before reading the contents of data_tgt and data_dft directly
+    void wait() const;
 
     size_t size() const;
 
