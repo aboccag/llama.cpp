@@ -3733,6 +3733,9 @@ ggml_tensor * llm_graph_context::build_attn(
 
     ggml_tensor * kv_rows = inp->self_attn_mask.rows;
 
+    // upper bound of the cells visible to a token, lets the backend read only these rows of K and V
+    int64_t n_kv_max = 0;
+
     if (cparams.training) {
         GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
 
@@ -3760,6 +3763,7 @@ ggml_tensor * llm_graph_context::build_attn(
                 ggml_build_forward_expand(gf, mask);
             } else {
                 mask = build_top_k_mask(mask, top_k, il);
+                n_kv_max = n_top;
             }
         }
 
@@ -3774,7 +3778,7 @@ ggml_tensor * llm_graph_context::build_attn(
 
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, n_kv_max, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
 
