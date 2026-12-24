@@ -149,27 +149,58 @@ static __global__ void top_k_radix_select(
         int shift) {
     constexpr int NBINS = 1 << RADIX_BITS;
 
-    const int row = blockIdx.x;
-    const int tid = threadIdx.x;
-    __shared__ int histogram[NBINS];
+    static_assert(BLOCK_SIZE % NBINS == 0, "one or more threads per bin");
+    constexpr int NGROUPS = BLOCK_SIZE / NBINS;
+
+    const int row   = blockIdx.x;
+    const int bin   = threadIdx.x % NBINS;
+    const int group = threadIdx.x / NBINS;
+    __shared__ int counts[NGROUPS][NBINS];
+    __shared__ int suffix[2][NBINS];
+
+    // read before the syncs, one thread writes it at the end
+    top_k_radix_state state = states[row];
 
     int count = 0;
-    for (int row_block = 0; row_block < blocks_per_row; ++row_block) {
+    for (int row_block = group; row_block < blocks_per_row; row_block += NGROUPS) {
         const size_t offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
-        count += block_histograms[offset + tid];
+        count += block_histograms[offset + bin];
     }
-    histogram[tid] = count;
+    counts[group][bin] = count;
     __syncthreads();
 
-    if (tid == 0) {
-        top_k_radix_state state = states[row];
-        int bin = NBINS - 1;
-        while (bin > 0 && histogram[bin] < state.rank) {
-            state.rank -= histogram[bin--];
+    // values in this bin and in the bins above it
+    int sum = 0;
+    if (group == 0) {
+#pragma unroll
+        for (int g = 0; g < NGROUPS; ++g) {
+            sum += counts[g][bin];
         }
-        state.prefix |= (uint32_t) bin << shift;
-        state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
-        states[row] = state;
+        suffix[0][bin] = sum;
+    }
+    count = sum;
+    int cur = 0;
+#pragma unroll
+    for (int step = 1; step < NBINS; step <<= 1) {
+        __syncthreads();
+        if (group == 0) {
+            if (bin + step < NBINS) {
+                sum += suffix[cur][bin + step];
+            }
+            suffix[cur ^ 1][bin] = sum;
+        }
+        cur ^= 1;
+    }
+
+    if (group == 0) {
+        const int above = sum - count;
+        // the highest bin that reaches the rank, or bin 0. one thread matches
+        if (above < state.rank && (sum >= state.rank || bin == 0)) {
+            state.rank -= above;
+            state.prefix |= (uint32_t) bin << shift;
+            state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+            states[row] = state;
+        }
     }
 }
 
@@ -278,8 +309,8 @@ static void top_k_radix_cuda(
             top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
                 <<<row_grid, BLOCK_SIZE, 0, stream>>>(
                     src, states, histograms, ncols, block_cols, blocks_per_row, shift);
-            top_k_radix_select<BLOCK_SIZE, RADIX_BITS>
-                <<<iter_nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
+            top_k_radix_select<4*BLOCK_SIZE, RADIX_BITS>
+                <<<iter_nrows, 4*BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
         }
 
         top_k_radix_gather<BLOCK_SIZE, RADIX_BITS>

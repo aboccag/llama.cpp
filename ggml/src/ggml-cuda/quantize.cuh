@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-reduce.cuh"
 #include "quantize-types.cuh"
 
 #include <cstdint>
@@ -17,6 +18,12 @@ void quantize_row_q8_1_cuda(
         const void * x, ggml_type type_src1, void * vy,
         int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
+
+// scaled = x*scale (ncols values per row, x and scaled contiguous), silu = SILU of the first ncols_silu values of each scaled row (contiguous),
+// vy = silu as q8_1 rows of ne0 values, same bits as quantize_row_q8_1_cuda
+void quantize_scale_silu_q8_1_cuda(
+        const float * x, float scale, float * scaled, float * silu, void * vy,
+        int64_t ncols, int64_t ncols_silu, int64_t ne0, int64_t nrows, cudaStream_t stream);
 
 void quantize_mmq_q8_1_cuda(
         const void * x, ggml_type type_src1, const int32_t * ids, void * vy,
@@ -136,3 +143,16 @@ void quantize_scatter_mmq_q8_1_cuda(const void *    x,
                                     int64_t         nrows_dst,
                                     int             n_expert_used,
                                     cudaStream_t    stream);
+
+// one value of a q8_1 row per lane, 32 consecutive lanes write one block. same bits as quantize_q8_1
+static __device__ __forceinline__ void quantize_store_q8_1(block_q8_1 & b, const int lane, const float v) {
+    const float  amax = warp_reduce_max<QK8_1>(fabsf(v));
+    const float  d    = amax / 127.0f;
+    const int8_t q    = amax == 0.0f ? 0 : roundf(v / d);
+    const int    sum  = warp_reduce_sum<QK8_1, true>((int) q);
+
+    b.qs[lane] = q;
+    if (lane == 0) {
+        b.ds = make_half2(d, d * sum);
+    }
+}

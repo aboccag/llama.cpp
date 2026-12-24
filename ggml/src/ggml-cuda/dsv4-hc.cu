@@ -2,6 +2,9 @@
 #include "common-launch.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+#include "common-reduce.cuh"
+#include "fusion.cuh"
+#include "quantize.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -103,7 +106,8 @@ static __global__ void dsv4_hc_comb_f32(
 }
 
 // affine: weights = w_scale_out*sigmoid(weights*w_scale_in + w_base) + w_bias_out, the fused MUL -> ADD -> SIGMOID -> SCALE chain
-template <bool gated, bool affine, typename T>
+// q8 != nullptr with convert: also the q8_1 rows of dst, see [TAG_CONVERT_SCRATCH]
+template <bool gated, bool affine, bool convert, typename T>
 static __global__ void dsv4_hc_pre(
         const T * x,
         const T * weights,
@@ -123,7 +127,8 @@ static __global__ void dsv4_hc_pre(
         const float * w_scale_in,
         const float * w_base,
         float w_scale_out,
-        float w_bias_out) {
+        float w_bias_out,
+        block_q8_1 * q8) {
     ggml_cuda_pdl_lc();
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t nr = n_embd * n_tokens;
@@ -153,6 +158,10 @@ static __global__ void dsv4_hc_pre(
     }
 
     dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
+    if constexpr (convert) {
+        // the rows are whole blocks
+        quantize_store_q8_1(q8[ir/QK8_1], ir % QK8_1, scale * sum);
+    }
 }
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
@@ -333,7 +342,14 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 
     GGML_ASSERT(!(gated && affine));
 
-    auto kernel = gated ? dsv4_hc_pre<true, false, T> : (affine ? dsv4_hc_pre<false, true, T> : dsv4_hc_pre<false, false, T>);
+    auto kernel = gated ? dsv4_hc_pre<true, false, false, T> : (affine ? dsv4_hc_pre<false, true, false, T> : dsv4_hc_pre<false, false, false, T>);
+    ggml_tensor * scratch = nullptr;
+    if constexpr (std::is_same_v<T, float>) {
+        scratch = n_embd % MATRIX_ROW_PADDING == 0 ? ggml_cuda_convert_target(ctx, dst) : nullptr;
+        if (scratch != nullptr) {
+            kernel = gated ? dsv4_hc_pre<true, false, true, T> : (affine ? dsv4_hc_pre<false, true, true, T> : dsv4_hc_pre<false, false, true, T>);
+        }
+    }
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const T *) x->data, (const T *) weights->data, (T *) dst->data,
             n_embd, hc, n_tokens,
@@ -342,7 +358,11 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
             nbd0 / sizeof(T), nbd1 / sizeof(T),
             scale,
             affine ? (const float *) mul->src[1]->data : nullptr, affine ? (const float *) add->src[1]->data : nullptr,
-            affine ? ggml_get_op_params_f32(weights_scale, 0) : 1.0f, affine ? ggml_get_op_params_f32(weights_scale, 1) : 0.0f);
+            affine ? ggml_get_op_params_f32(weights_scale, 0) : 1.0f, affine ? ggml_get_op_params_f32(weights_scale, 1) : 0.0f,
+            scratch != nullptr ? (block_q8_1 *) scratch->data : nullptr);
+    if (scratch != nullptr) {
+        ctx.convert_scratch_set(scratch, n_tokens, GGML_TYPE_Q8_1);
+    }
 }
 
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
@@ -426,4 +446,30 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(dst->type));
     }
+}
+
+static __global__ void gated_add_f32(const float * gate, const float * x, const float * y, float * dst, const int ncols) {
+    ggml_cuda_pdl_lc();
+    const int i   = blockDim.x*blockIdx.x + threadIdx.x;
+    const int row = blockIdx.y;
+    if (i >= ncols) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    const float g = 1.0f / (1.0f + expf(-gate[row]));
+    const int64_t k = (int64_t) row*ncols + i;
+    // no FMA, so that the result has the bits of the separate MUL and ADD
+    dst[k] = __fadd_rn(y[k], __fmul_rn(x[k], g));
+}
+
+void ggml_cuda_op_gated_add(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * x, const ggml_tensor * y, ggml_tensor * dst) {
+    constexpr int block_size = 256;
+    const int64_t ncols = dst->ne[0];
+    const int64_t nrows = ggml_nrows(dst);
+    GGML_ASSERT(ncols <= INT_MAX - block_size && nrows <= UINT16_MAX);
+
+    const dim3 block_nums((ncols + block_size - 1)/block_size, nrows, 1);
+    const ggml_cuda_kernel_launch_params launch_params(block_nums, dim3(block_size, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(gated_add_f32, launch_params, (const float *) gate->data, (const float *) x->data, (const float *) y->data, (float *) dst->data, (int) ncols);
 }

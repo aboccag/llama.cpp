@@ -35,6 +35,26 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 // [TAG_CONVERT_SCRATCH] reserve the converted copy of producer outputs read by quantized matmuls (called from graph_optimize)
 void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 
+// [TAG_CONVERT_SCRATCH] the convert scratch of any producer, or nullptr. producers other than the MUL of ggml_cuda_convert_scratch:
+//   the SILU of a SCALE -> SILU (ggml_cuda_try_fuse_scale_silu writes the rows)
+//   an HC_PRE or a GLU with two inputs (their kernels write the rows)
+//   the MUL of a UNARY -> MUL (ggml_cuda_op_unary_mul, ggml_cuda_try_fuse_rms_norm_gated)
+static inline ggml_tensor * ggml_cuda_convert_scratch_any(const ggml_tensor * producer) {
+    if (producer->op == GGML_OP_MUL) {
+        return ggml_cuda_convert_scratch(producer);
+    }
+    if ((producer->op != GGML_OP_DSV4_HC_PRE && producer->op != GGML_OP_GLU && (producer->op != GGML_OP_UNARY || ggml_get_unary_op(producer) != GGML_UNARY_OP_SILU)) ||
+            producer->extra == nullptr) {
+        return nullptr;
+    }
+    ggml_tensor * scratch = (ggml_tensor *) producer->extra;
+    GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer);
+    return scratch;
+}
+
+// [TAG_CONVERT_SCRATCH] where the kernel of the producer writes its q8_1 rows, or nullptr. the caller calls convert_scratch_set after the launch
+ggml_tensor * ggml_cuda_convert_target(const ggml_backend_cuda_context & ctx, const ggml_tensor * producer);
+
 // [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
 

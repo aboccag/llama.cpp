@@ -7,6 +7,8 @@
 #include "common-math.cuh"
 #include "quantize.cuh"
 #include "convert.cuh"
+#include "unary.cuh"
+#include <algorithm>
 #include <cstdint>
 
 // HIP char4 can contain unsigned plain char. Q8_1 codes must be signed.
@@ -205,6 +207,45 @@ static __global__ void quantize_q8_1(
     }
 
     y[ib].ds = make_half2(d, d * sum);
+}
+
+static __global__ void quantize_scale_silu_q8_1(
+        const float * x, const float scale, float * scaled, float * silu, block_q8_1 * y,
+        const int ncols, const int ncols_silu, const int ne0) {
+    ggml_cuda_pdl_lc();
+    const int i   = (int) (blockDim.x*blockIdx.x + threadIdx.x);
+    const int row = blockIdx.y;
+
+    ggml_cuda_pdl_sync();
+    float v = 0.0f;
+    if (i < ncols) {
+        // the same operations as the scale and silu kernels
+        v = scale * x[(int64_t) row*ncols + i] + 0.0f;
+        scaled[(int64_t) row*ncols + i] = v;
+    }
+    if (i < ncols_silu) {
+        v = ggml_cuda_op_silu_single(v);
+        silu[(int64_t) row*ncols_silu + i] = v;
+    } else {
+        v = 0.0f;
+    }
+
+    if (i >= ne0) {
+        return; // whole warps, ne0 is a multiple of the block size
+    }
+
+    quantize_store_q8_1(y[((int64_t) row*ne0 + i)/QK8_1], i % QK8_1, v);
+}
+
+void quantize_scale_silu_q8_1_cuda(
+        const float * x, const float scale, float * scaled, float * silu, void * vy,
+        const int64_t ncols, const int64_t ncols_silu, const int64_t ne0, const int64_t nrows, cudaStream_t stream) {
+    GGML_ASSERT(ne0 % CUDA_QUANTIZE_BLOCK_SIZE == 0 && ncols_silu <= ncols && ncols_silu <= ne0 && nrows <= UINT16_MAX);
+    const int64_t nblocks = (std::max(ncols, ne0) + CUDA_QUANTIZE_BLOCK_SIZE - 1) / CUDA_QUANTIZE_BLOCK_SIZE;
+    const dim3 num_blocks(nblocks, nrows, 1);
+    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(num_blocks, block_size, 0, stream);
+    ggml_cuda_kernel_launch(quantize_scale_silu_q8_1, launch_params, x, scale, scaled, silu, (block_q8_1 *) vy, (int) ncols, (int) ncols_silu, (int) ne0);
 }
 
 __device__ __forceinline__ uint8_t compute_e8m0_scale(float amax) {

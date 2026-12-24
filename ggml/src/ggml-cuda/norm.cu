@@ -4,6 +4,7 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "norm.cuh"
+#include "fusion.cuh"
 #include "convert.cuh"
 #include <cstdint>
 
@@ -121,6 +122,30 @@ struct rms_norm_convert_dst {
     int64_t     stride_channel = 0;
     int64_t     stride_sample  = 0;
 };
+
+// one q8_1 block = 8 float4 on 8 consecutive lanes, v is the float4 with index i of the row
+static __device__ __forceinline__ void rms_norm_store_q8_1(block_q8_1 * q8c, const int i, const bool valid, const float4 v) {
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax = warp_reduce_max<8>(amax);
+
+    const float d = amax / 127.0f;
+    const int8_t q0 = amax == 0.0f ? 0 : roundf(v.x / d);
+    const int8_t q1 = amax == 0.0f ? 0 : roundf(v.y / d);
+    const int8_t q2 = amax == 0.0f ? 0 : roundf(v.z / d);
+    const int8_t q3 = amax == 0.0f ? 0 : roundf(v.w / d);
+
+    const int sum = warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
+
+    if (valid) {
+        block_q8_1 * b = q8c + i/8;
+        char4 qv;
+        qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
+        ((char4 *) b->qs)[i % 8] = qv;
+        if (i % 8 == 0) {
+            b->ds = make_half2(d, d * sum);
+        }
+    }
+}
 
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
 // T_convert block_q8_1: also write dst as q8_1 rows in the MMVQ src1 layout, same bits as quantize_q8_1
@@ -255,26 +280,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                                             ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].z)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].w)));
                         }
 
-                        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-                        amax = warp_reduce_max<8>(amax);
-
-                        const float d = amax / 127.0f;
-                        const int8_t q0 = amax == 0.0f ? 0 : roundf(v.x / d);
-                        const int8_t q1 = amax == 0.0f ? 0 : roundf(v.y / d);
-                        const int8_t q2 = amax == 0.0f ? 0 : roundf(v.z / d);
-                        const int8_t q3 = amax == 0.0f ? 0 : roundf(v.w / d);
-
-                        const int sum = warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
-
-                        if (valid) {
-                            block_q8_1 * b = q8c + i/8;
-                            char4 qv;
-                            qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
-                            ((char4 *) b->qs)[i % 8] = qv;
-                            if (i % 8 == 0) {
-                                b->ds = make_half2(d, d * sum);
-                            }
-                        }
+                        rms_norm_store_q8_1(q8c, i, valid, v);
                     }
 
                     // zero padding blocks, as quantize_q8_1 writes them
@@ -1157,4 +1163,143 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t s03 = nb03 / ts0;
 
     l2_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
+}
+
+// fused SIGMOID -> SCALE -> DSV4_HC_POST (no comb) -> RMS_NORM -> MUL: one block per stream and token
+// writes the HC_POST output (the next residual), the MUL and its q8_1 rows (see [TAG_CONVERT_SCRATCH])
+template <int block_size>
+static __global__ void __launch_bounds__(block_size, 1) hc_post_rms_norm_f32(
+        const float * x, const float * residual, const float * post, const float * mul, float * dst_hc, float * dst, block_q8_1 * q8,
+        const int ncols, const int64_t sx1, const int64_t sr1, const int64_t sr2, const int64_t sp1, const int64_t sm1, const float scale_out, const float eps) {
+    ggml_cuda_pdl_lc();
+    const int stream   = blockIdx.x;
+    const int token    = blockIdx.y;
+    const int i        = threadIdx.x;
+    const int ncols4   = ncols/4;
+    const int64_t row  = (int64_t) token*gridDim.x + stream;
+    const bool   valid = i < ncols4;
+
+    extern __shared__ float s_sum[];
+
+    ggml_cuda_pdl_sync();
+
+    const float p = scale_out * (1.0f / (1.0f + expf(-post[token*sp1 + stream])));
+
+    float4 v   = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float  tmp = 0.0f;
+    if (valid) {
+        const float4 xv = ((const float4 *) (x + token*sx1))[i];
+        const float4 rv = ((const float4 *) (residual + token*sr2 + stream*sr1))[i];
+        v.x = xv.x*p + rv.x;
+        v.y = xv.y*p + rv.y;
+        v.z = xv.z*p + rv.z;
+        v.w = xv.w*p + rv.w;
+        ((float4 *) (dst_hc + row*ncols))[i] = v;
+        tmp += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+    }
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / ncols + eps);
+
+    if (valid) {
+        const float4 m = ((const float4 *) (mul + stream*sm1))[i];
+        v = make_float4(scale*v.x, scale*v.y, scale*v.z, scale*v.w);
+        v.x *= m.x;
+        v.y *= m.y;
+        v.z *= m.z;
+        v.w *= m.w;
+        ((float4 *) (dst + row*ncols))[i] = v;
+    }
+    rms_norm_store_q8_1(q8 + row*(ncols/QK8_1), i, valid, v);
+}
+
+bool ggml_cuda_op_hc_post_rms_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * sigmoid, const ggml_tensor * scale_out, ggml_tensor * hc_post,
+        const ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * scratch) {
+    const ggml_tensor * x        = hc_post->src[0];
+    const ggml_tensor * residual = hc_post->src[1];
+    const ggml_tensor * post     = sigmoid->src[0];
+    const ggml_tensor * weight   = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+
+    const int64_t ncols = hc_post->ne[0];
+    const int64_t hc    = hc_post->ne[1];
+    const int64_t nt    = hc_post->ne[2];
+    if (ncols % MATRIX_ROW_PADDING != 0 || ncols/4 > 1024 || nt > UINT16_MAX) {
+        return false;
+    }
+
+    const dim3 grid(hc, nt, 1);
+    const auto launch = [&](auto bs) {
+        constexpr int block_size = decltype(bs)::value;
+        const ggml_cuda_kernel_launch_params launch_params{ grid, dim3(block_size, 1, 1), 32*sizeof(float), ctx.stream() };
+        ggml_cuda_kernel_launch(hc_post_rms_norm_f32<block_size>, launch_params,
+            (const float *) x->data, (const float *) residual->data, (const float *) post->data, (const float *) weight->data,
+            (float *) hc_post->data, (float *) mul->data, (block_q8_1 *) scratch->data, (int) ncols,
+            (int64_t) (x->nb[1]/sizeof(float)), (int64_t) (residual->nb[1]/sizeof(float)), (int64_t) (residual->nb[2]/sizeof(float)),
+            (int64_t) (post->nb[1]/sizeof(float)), (int64_t) (weight->nb[1]/sizeof(float)),
+            ggml_get_op_params_f32(scale_out, 0), ggml_get_op_params_f32(rms_norm, 0));
+    };
+    // the block sizes of rms_norm_f32_dispatch, so that the sums have the same order
+    if (ncols/4 <= 128) {
+        launch(std::integral_constant<int, 128>{});
+    } else if (ncols/4 <= 256) {
+        launch(std::integral_constant<int, 256>{});
+    } else if (ncols/4 <= 512) {
+        launch(std::integral_constant<int, 512>{});
+    } else {
+        launch(std::integral_constant<int, 1024>{});
+    }
+    return true;
+}
+
+// fused RMS_NORM -> MUL by a weight -> MUL by sigmoid(gate) for rows of 128 values, one warp per row
+template <bool convert>
+static __global__ void __launch_bounds__(32, 1) rms_norm_gated_f32(
+        const float * x, const float * weight, const float * gate, float * dst,
+        const int64_t sx1, const int64_t sx2, const int64_t sx3, const int64_t sg1, const int64_t sg2, const int64_t sg3,
+        const int ne2, const float eps, block_q8_1 * q8) {
+    ggml_cuda_pdl_lc();
+    const int i  = threadIdx.x;
+    const int i1 = blockIdx.x;
+    const int i2 = blockIdx.y % ne2;
+    const int i3 = blockIdx.y / ne2;
+
+    ggml_cuda_pdl_sync();
+
+    float4 v = ((const float4 *) (x + i3*sx3 + i2*sx2 + i1*sx1))[i];
+    float tmp = v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+    tmp = warp_reduce_sum(tmp);
+    const float scale = rsqrtf(tmp / 128 + eps);
+
+    const float4 m = ((const float4 *) weight)[i];
+    const float * g = gate + i3*sg3 + i2*sg2 + i1*sg1 + 4*i;
+    v = make_float4(scale*v.x, scale*v.y, scale*v.z, scale*v.w);
+    v.x *= m.x;
+    v.y *= m.y;
+    v.z *= m.z;
+    v.w *= m.w;
+    v.x *= 1.0f / (1.0f + expf(-g[0]));
+    v.y *= 1.0f / (1.0f + expf(-g[1]));
+    v.z *= 1.0f / (1.0f + expf(-g[2]));
+    v.w *= 1.0f / (1.0f + expf(-g[3]));
+    const int64_t row = (int64_t) blockIdx.y*gridDim.x + i1;
+    ((float4 *) (dst + row*128))[i] = v;
+    if constexpr (convert) {
+        rms_norm_store_q8_1(q8 + row*(128/QK8_1), i, true, v);
+    }
+}
+
+void ggml_cuda_op_rms_norm_gated(ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm, const ggml_tensor * weight, const ggml_tensor * gate, ggml_tensor * dst) {
+    const ggml_tensor * x = rms_norm->src[0];
+    GGML_ASSERT(x->ne[0] == 128);
+    const dim3 grid(x->ne[1], x->ne[2]*x->ne[3], 1);
+    const ggml_cuda_kernel_launch_params launch_params{ grid, dim3(32, 1, 1), 0, ctx.stream() };
+    // the q8_1 rows have no padding between them
+    ggml_tensor * scratch = ggml_cuda_convert_target(ctx, dst);
+    ggml_cuda_kernel_launch(scratch != nullptr ? rms_norm_gated_f32<true> : rms_norm_gated_f32<false>, launch_params,
+        (const float *) x->data, (const float *) weight->data, (const float *) gate->data, (float *) dst->data,
+        (int64_t) (x->nb[1]/sizeof(float)), (int64_t) (x->nb[2]/sizeof(float)), (int64_t) (x->nb[3]/sizeof(float)),
+        (int64_t) (gate->nb[1]/sizeof(float)), (int64_t) (gate->nb[2]/sizeof(float)), (int64_t) (gate->nb[3]/sizeof(float)),
+        (int) x->ne[2], ggml_get_op_params_f32(rms_norm, 0), scratch != nullptr ? (block_q8_1 *) scratch->data : nullptr);
+    if (scratch != nullptr) {
+        ctx.convert_scratch_set(scratch, ggml_nrows(dst), GGML_TYPE_Q8_1);
+    }
 }

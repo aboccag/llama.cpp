@@ -1,6 +1,9 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "unary.cuh"
+#include "common-reduce.cuh"
+#include "fusion.cuh"
+#include "quantize.cuh"
 #include "convert.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
@@ -341,11 +344,43 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, 
     dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]));
 }
 
+// also the q8_1 rows of dst, without padding between the rows, see [TAG_CONVERT_SCRATCH]. n and the block size are multiples of 32
+template <float (*op)(float)>
+static __global__ void unary_gated_q8_1_kernel(const float * x, const float * g, float * dst, block_q8_1 * q8, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
+    ggml_cuda_pdl_lc();
+    const int64_t i     = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+    const bool    valid = i < k;
+
+    float v = 0.0f;
+    ggml_cuda_pdl_sync();
+    if (valid) {
+        v = op(x[(i / n) * o0 + (i % n)]) * g[(i / n) * o1 + (i % n)];
+        dst[i] = v;
+        // k is a multiple of 32: the lanes of a warp are all valid or all not
+        quantize_store_q8_1(q8[i/QK8_1], i % QK8_1, v);
+    }
+}
+
 template <float (*op)(float), typename T>
 static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream) {
     const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_gated_op_kernel<op, T>, launch_params, x, g, dst, k, n, o0, o1);
+}
+
+// launches only if dst has a scratch for its q8_1 rows, returns whether it launched
+template <float (*op)(float)>
+static bool unary_gated_q8_1_cuda(ggml_backend_cuda_context & ctx, const float * x, const float * g, ggml_tensor * dst, const int64_t o0, const int64_t o1) {
+    ggml_tensor * scratch = dst->ne[0] % QK8_1 == 0 ? ggml_cuda_convert_target(ctx, dst) : nullptr;
+    if (scratch == nullptr) {
+        return false;
+    }
+    const int64_t k = ggml_nelements(dst);
+    const dim3 num_blocks((k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE);
+    const ggml_cuda_kernel_launch_params launch_params(num_blocks, dim3(CUDA_GLU_BLOCK_SIZE), 0, ctx.stream());
+    ggml_cuda_kernel_launch(unary_gated_q8_1_kernel<op>, launch_params, x, g, (float *) dst->data, (block_q8_1 *) scratch->data, k, dst->ne[0], o0, o1);
+    ctx.convert_scratch_set(scratch, ggml_nrows(dst), GGML_TYPE_Q8_1);
+    return true;
 }
 
 template <float (*op)(float)>
@@ -407,6 +442,9 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             src1_p += swapped ? 0 : nc;
         }
 
+        if (src1 && unary_gated_q8_1_cuda<op>(ctx, src0_p, src1_p, dst, src0_o / sizeof(float), src1_o / sizeof(float))) {
+            return;
+        }
         unary_gated_cuda<op>(src0_p, src1_p, (float *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), stream);
     }
 }
@@ -759,6 +797,9 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
         unary_gated_cuda<op>((const nv_bfloat16 *) unary_src->data, (const nv_bfloat16 *) other_src->data,
                              (nv_bfloat16 *) mul_node->data, k, nc,
                              unary_stride / sizeof(nv_bfloat16), other_stride / sizeof(nv_bfloat16), stream);
+    } else if (unary_gated_q8_1_cuda<op>(ctx, (const float *) unary_src->data, (const float *) other_src->data, mul_node,
+                                         unary_stride / sizeof(float), other_stride / sizeof(float))) {
+        // also wrote the q8_1 rows
     } else {
         unary_gated_cuda<op>((const float *) unary_src->data, (const float *) other_src->data,
                              (float *) mul_node->data, k, nc,

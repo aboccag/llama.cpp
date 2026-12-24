@@ -2567,7 +2567,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
 
         // [TAG_CONVERT_SCRATCH] the scratch is not a src of any node, but the captured kernels use its data
-        if (const ggml_tensor * scratch = ggml_cuda_convert_scratch(cgraph->nodes[i])) {
+        if (const ggml_tensor * scratch = ggml_cuda_convert_scratch_any(cgraph->nodes[i])) {
             prop.extra_data = scratch->data;
         }
 
@@ -2665,6 +2665,16 @@ static int ggml_cuda_graph_chunk_size() {
     return chunk_size;
 }
 
+// the GPU starts a CUDA graph only when all of it is submitted, so the first chunk is short and the next ones grow
+static int ggml_cuda_graph_first_chunk_size() {
+    static const int first = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_FIRST_CHUNK_SIZE");
+        const int size = env != nullptr ? atoi(env) : 32;
+        return size > 0 ? size : INT_MAX;
+    }();
+    return std::min(first, ggml_cuda_graph_chunk_size());
+}
+
 // end the capture of chunk `idx`, update or create its executable and launch it
 static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
     cudaGraph_t cuda_graph = nullptr;
@@ -2703,7 +2713,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
     const int         chunk_size = ggml_cuda_graph_chunk_size();
-    int               chunk_end  = chunk_size;
+    int               chunk_cur  = ggml_cuda_graph_first_chunk_size();
+    int               chunk_end  = chunk_cur;
     size_t            n_chunks   = 0;
 #endif // USE_CUDA_GRAPH
 
@@ -2802,7 +2813,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
-                    chunk_end = i + chunk_size;
+                    chunk_cur = std::min(chunk_size, 4*chunk_cur);
+                    chunk_end = i + chunk_cur;
                 }
 #endif // USE_CUDA_GRAPH
                 if (is_concurrent_event_active) {
