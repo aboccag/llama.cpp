@@ -6,6 +6,7 @@
 
 #include "ggml-cpp.h"
 
+#include <atomic>
 #include <array>
 #include <algorithm>
 #include <functional>
@@ -4439,4 +4440,59 @@ bool llama_sampler_backend_can_batch(const llama_sampler * sampler) {
         }
     }
     return true;
+}
+
+std::string llama_sampler_backend_config(const llama_sampler * sampler) {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_SAMPLING_KEEP_GRAPH");
+        return env == nullptr || atoi(env) != 0;
+    }();
+
+    std::string res;
+    const auto add = [&res](const auto & value) {
+        res.append((const char *) &value, sizeof(value));
+    };
+
+    // samplers with other graph state are only equal to themselves
+    static std::atomic<uint64_t> n_unique = 0;
+    const auto unique = [&]() {
+        res = "unique";
+        add(++n_unique);
+        return res;
+    };
+
+    if (!enabled || sampler->iface != &llama_sampler_chain_i) {
+        return unique();
+    }
+    for (const auto & entry : ((const llama_sampler_chain *) sampler->ctx)->samplers) {
+        if (!entry.is_backend) {
+            break;
+        }
+        const auto * iface = entry.ptr->iface;
+        add(iface);
+        if (iface == &llama_sampler_empty_i || iface == &llama_sampler_greedy_i) {
+            continue;
+        }
+        if (iface == &llama_sampler_dist_i) {
+            add(((const llama_sampler_dist *) entry.ptr->ctx)->backend_transactional);
+        } else if (iface == &llama_sampler_top_k_i) {
+            add(((const llama_sampler_top_k *) entry.ptr->ctx)->k);
+        } else if (iface == &llama_sampler_top_p_i) {
+            add(((const llama_sampler_top_p *) entry.ptr->ctx)->p);
+            add(((const llama_sampler_top_p *) entry.ptr->ctx)->min_keep);
+        } else if (iface == &llama_sampler_min_p_i) {
+            add(((const llama_sampler_min_p *) entry.ptr->ctx)->p);
+            add(((const llama_sampler_min_p *) entry.ptr->ctx)->min_keep);
+        } else if (iface == &llama_sampler_temp_i) {
+            add(((const llama_sampler_temp *) entry.ptr->ctx)->temp);
+        } else if (iface == &llama_sampler_temp_ext_i) {
+            const auto * sctx = (const llama_sampler_temp_ext *) entry.ptr->ctx;
+            add(sctx->temp);
+            add(sctx->delta);
+            add(sctx->exponent);
+        } else {
+            return unique();
+        }
+    }
+    return res;
 }

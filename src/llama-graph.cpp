@@ -1606,11 +1606,14 @@ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
         return false;
     }
 
+    // the samplers have the configs of the ones that the graph was built for, see llm_graph_params::allow_reuse
     for (const auto & [seq_id, sampler] : params.samplers) {
-        if (samplers[seq_id] != sampler) {
+        auto it = samplers.find(seq_id);
+        if (it == samplers.end() || (it->second != sampler && !can_keep)) {
             return false;
         }
     }
+    samplers = params.samplers;
 
     return true;
 }

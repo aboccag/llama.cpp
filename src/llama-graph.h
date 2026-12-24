@@ -920,20 +920,8 @@ struct llm_graph_params {
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
-    static bool samplers_equal(
-          const std::map<llama_seq_id, llama_sampler *> & lhs,
-          const std::map<llama_seq_id, llama_sampler *> & rhs) {
-        if (lhs.size() != rhs.size()) {
-            return false;
-        }
-        for (const auto & [seq_id, sampler] : lhs) {
-            auto it = rhs.find(seq_id);
-            if (it == rhs.end() || it->second != sampler) {
-                return false;
-            }
-        }
-        return true;
-    }
+    // llama_sampler_backend_config() of the samplers. a sampler of an old graph can be freed, so the samplers are never compared
+    std::map<llama_seq_id, std::string> sampler_configs;
 
     uint32_t n_outputs;
 
@@ -982,7 +970,7 @@ struct llm_graph_params {
             return false;
         }
 
-        if (!samplers_equal(samplers, other.samplers)) {
+        if (sampler_configs != other.sampler_configs) {
             return false;
         }
 

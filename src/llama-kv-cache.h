@@ -211,6 +211,10 @@ public:
     // the ubatch splits into n_slices groups of tokens with one sequence each
     // if it cannot (f.ex. interleaved or coupled sequences), it is a single slice over the cells of all its sequences
     // TODO: allow slices with coupled sequences
+    // the graphs are built for a padded number of cells (or groups of n_group cells), a new number needs new graphs for all batch sizes
+    // the padding grows with the number of cells, so that a long generation does not rebuild them every few tokens
+    static uint32_t pad_n_kv(uint32_t n, uint32_t n_group = 1);
+
     static uint32_t get_n_kv_slices(const llama_ubatch & ubatch);
 
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)

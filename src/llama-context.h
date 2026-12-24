@@ -415,6 +415,10 @@ private:
         // !samplers.empty() to check if any samplers are active
         std::map<llama_seq_id, llama_sampler *> samplers;
 
+        // llama_sampler_backend_config() of the samplers, and the ones of the last sched_reserve()
+        std::map<llama_seq_id, std::string> configs;
+        std::map<llama_seq_id, std::string> configs_reserved;
+
         buffer_view<float>       logits     = {nullptr, 0};
         buffer_view<llama_token> sampled    = {nullptr, 0};
         buffer_view<float>       probs      = {nullptr, 0};

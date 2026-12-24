@@ -1448,17 +1448,28 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
+uint32_t llama_kv_cache::pad_n_kv(uint32_t n, uint32_t n_group) {
+    static const uint32_t n_min = [] { const char * e = getenv("LLAMA_KV_PAD");     return e ? (uint32_t) std::max(256, atoi(e)) : 1024u; }();
+    static const uint32_t n_div = [] { const char * e = getenv("LLAMA_KV_PAD_DIV"); return e ? (uint32_t) std::max(0, atoi(e)) : 8u; }();
+
+    uint32_t n_pad = n_min/n_group;
+    if (n_div > 0) {
+        while (n_pad < n/n_div) {
+            n_pad *= 2;
+        }
+    }
+    return std::max(n_pad, GGML_PAD(n, n_pad));
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
-
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
 
-        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
+        result = std::max(std::min(cells.size(), pad_n_kv(cells.used_max_p1())), result);
     }
 
     return result;
@@ -1536,8 +1547,6 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
-
     uint32_t n_max = 0;
 
     const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
@@ -1554,7 +1563,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     // pad like n_kv so that the graph can be reused
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
-    return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
+    return std::min(pad_n_kv(n_max), get_size());
 }
 
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {

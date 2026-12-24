@@ -1031,11 +1031,13 @@ void llama_context::sched_reserve() {
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
     sched_sync_family();
 
-    if (!sched_need_reserve) {
+    // a new sampler with the config of the previous one, f.ex. for the next request, can use the same graphs
+    if (!sched_need_reserve && sampling.configs == sampling.configs_reserved) {
         return;
     }
 
     sched_need_reserve = false;
+    sampling.configs_reserved = sampling.configs;
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
@@ -2147,10 +2149,8 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
             LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
             warned = true;
         }
-        if (sampling.samplers.count(seq_id) > 0) {
-            sched_need_reserve = true;
-        }
         sampling.samplers.erase(seq_id);
+        sampling.configs.erase(seq_id);
         return false;
     }
 
@@ -2166,8 +2166,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
 
         sampling.samplers[seq_id] = sampler;
-
-        sched_need_reserve = true;
+        sampling.configs [seq_id] = llama_sampler_backend_config(sampler);
 
         return true;
     }
@@ -2175,18 +2174,14 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (sampler && !can_offload) {
         LLAMA_LOG_WARN("%s: sampler '%s' for seq_id = %d, cannot be offloaded to the backend\n", __func__, llama_sampler_name(sampler), seq_id);
 
-        if (sampling.samplers.count(seq_id) > 0) {
-            sched_need_reserve = true;
-        }
-
         sampling.samplers.erase(seq_id);
+        sampling.configs.erase(seq_id);
 
         return false;
     }
 
     sampling.samplers.erase(seq_id);
-
-    sched_need_reserve = true;
+    sampling.configs.erase(seq_id);
 
     return true;
 }
@@ -2306,7 +2301,10 @@ void llama_context::graph_slot_pick(const llama_ubatch & ubatch, const llama_mem
                     graph_slots[i].t_used = ++graph_slot_clock;
                     return;
                 }
-                i_same = i;
+                // the end of a prompt has one output, a batch of drafts one for each token
+                if (res->get_params().n_outputs == n_outputs) {
+                    i_same = i;
+                }
             }
         }
         if (i_old == 0 || slot.t_used < graph_slots[i_old].t_used) {
@@ -3766,6 +3764,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
+        /*.sampler_configs =*/ sampling.configs,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,

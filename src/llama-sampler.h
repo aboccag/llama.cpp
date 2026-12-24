@@ -2,6 +2,7 @@
 
 #include "llama.h"
 
+#include <string>
 #include <vector>
 
 struct llama_vocab;
@@ -37,6 +38,10 @@ struct llama_sampler_chain {
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
+
+// what the graph of a backend sampler depends on: equal strings mean that the same graph works for both samplers
+// it does not cover the state (the seed, the RNG), which only sets the inputs of the graph
+std::string llama_sampler_backend_config(const llama_sampler * sampler);
 
 // whether llama_sampler_i::backend_apply handles llama_sampler_data::n_rows > 1
 bool llama_sampler_backend_can_batch(const llama_sampler * sampler);
