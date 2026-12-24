@@ -38,6 +38,9 @@ struct llama_sampler_chain {
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
 
+// whether llama_sampler_i::backend_apply handles llama_sampler_data::n_rows > 1
+bool llama_sampler_backend_can_batch(const llama_sampler * sampler);
+
 // the input tensors that the sampler created for the last graph it was added to. a graph that is kept saves them after the
 // build and restores them before llama_sampler_i::backend_set_input
 // save returns false if a sampler has graph state that is not covered, then the graph can only be used until the next build

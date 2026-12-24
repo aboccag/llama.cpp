@@ -5024,11 +5024,63 @@ void llm_graph_context::build_sampling() const {
 
     static const std::vector<uint32_t> no_rows;
 
+    static const bool sampling_batch = [] {
+        const char * env = getenv("LLAMA_SAMPLING_BATCH");
+        return env == nullptr || atoi(env) != 0;
+    }();
+
     // every sampler builds n_outputs_max_per_seq chains, like the reserve, so the graph keeps its topology
     // whatever rows the ubatch outputs: a chain without a row works on the first row and is not selected
     for (const auto & [seq_id, sampler] : samplers) {
         const auto it = sampling_rows.find(seq_id);
         const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
+
+        // one chain for all rows if the samplers support it
+        // the number of rows only changes the shape of its tensors, so also this graph keeps its topology
+        if (sampling_batch && cparams.n_outputs_max_per_seq > 1 && llama_sampler_backend_can_batch(sampler) &&
+                (rows.empty() || rows.back() - rows.front() + 1 == rows.size())) {
+            const bool    active = !rows.empty();
+            const int64_t n      = std::max<int64_t>(1, rows.size());
+
+            ggml_tensor * logits_seq = ggml_view_2d(ctx0, logits_t, logits_t->ne[0], n, logits_t->nb[1], (active ? rows.front() : 0)*logits_t->nb[1]);
+            ggml_format_name(logits_seq, "logits_seq_%d", seq_id);
+
+            struct llama_sampler_data data = {
+                /*.logits       =*/ logits_seq,
+                /*.probs        =*/ nullptr,
+                /*.sampled      =*/ nullptr,
+                /*.candidates   =*/ nullptr,
+                /*.n_rows       =*/ n,
+            };
+            sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+
+            const auto add_output = [&](ggml_tensor * t, std::vector<ggml_tensor *> & t_rows) {
+                if (t == nullptr) {
+                    return;
+                }
+                res->t_sampling_all.push_back(t);
+                outs[1] = t;
+                ggml_build_forward_select(gf, outs.data(), outs.size(), active ? 1 : 0);
+
+                GGML_ASSERT(ggml_is_contiguous(t));
+                const int64_t n_values = ggml_nelements(t)/n;
+                for (int64_t i = 0; i < cparams.n_outputs_max_per_seq; ++i) {
+                    const bool used = active && i < n;
+                    ggml_tensor * view = ggml_view_1d(ctx0, t, n_values, (used ? i : 0)*n_values*ggml_element_size(t));
+                    if (used) {
+                        ggml_build_forward_expand(gf, view);
+                        t_rows[rows[i]] = view;
+                    } else {
+                        ggml_build_forward_order(gf, view);
+                    }
+                }
+            };
+            add_output(data.sampled,    res->t_sampled);
+            add_output(data.probs,      res->t_sampled_probs);
+            add_output(data.logits,     res->t_sampled_logits);
+            add_output(data.candidates, res->t_candidates);
+            continue;
+        }
 
         for (uint32_t i = 0; i < cparams.n_outputs_max_per_seq; ++i) {
             const bool     active = i < rows.size();
@@ -5043,6 +5095,7 @@ void llm_graph_context::build_sampling() const {
                 /*.probs        =*/ nullptr,
                 /*.sampled      =*/ nullptr,
                 /*.candidates   =*/ nullptr,
+                /*.n_rows       =*/ 1,
             };
 
             assert(sampler->iface->backend_apply);

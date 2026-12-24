@@ -2662,14 +2662,31 @@ static void copy_tensor_async_rows(
         GGML_ASSERT(n_elements <= stride);
         GGML_ASSERT((size_t) row * stride + n_elements <= dst.size);
 
+        // the next rows can be adjacent views of the same tensor
+        size_t n_rows = 1;
+        while (tensor->view_src != nullptr && i + n_rows < tensors.size()) {
+            const ggml_tensor * next = tensors[i + n_rows];
+            if (next == nullptr || next->view_src != tensor->view_src || !ggml_are_same_shape(next, tensor) || !ggml_is_contiguous(next) ||
+                    next->view_offs != tensor->view_offs + n_rows*ggml_nbytes(tensor)) {
+                break;
+            }
+            ++n_rows;
+        }
+        GGML_ASSERT((row + n_rows - 1)*stride + n_elements <= dst.size);
+
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, tensor);
         T * row_ptr = dst.data + (size_t) row * stride;
-        ggml_backend_tensor_get_async(backend, tensor, row_ptr, 0, ggml_nbytes(tensor));
+        if (n_rows > 1) {
+            ggml_backend_tensor_get_2d_async(backend, tensor->view_src, row_ptr, tensor->view_offs, ggml_nbytes(tensor), n_rows, ggml_nbytes(tensor), stride*sizeof(T));
+        } else {
+            ggml_backend_tensor_get_async(backend, tensor, row_ptr, 0, ggml_nbytes(tensor));
+        }
 
         if (counts) {
-            GGML_ASSERT(row < counts->size());
-            (*counts)[row] = n_elements;
+            GGML_ASSERT(row + n_rows <= counts->size());
+            std::fill_n(counts->begin() + row, n_rows, (uint32_t) n_elements);
         }
+        i += n_rows - 1;
     }
 }
 

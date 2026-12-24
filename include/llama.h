@@ -1460,6 +1460,10 @@ extern "C" {
         struct ggml_tensor * probs;
         struct ggml_tensor * sampled;
         struct ggml_tensor * candidates;
+
+        // the outputs that the tensors hold, 0 is the same as 1. each output is sampled on its own
+        // more than 1 only if llama_sampler_backend_can_batch(), then the last dimension of the tensors is n_rows
+        int64_t n_rows;
     };
 
     // user code can implement the interface below in order to create custom llama_sampler
