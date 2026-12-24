@@ -1364,6 +1364,75 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
+// [TAG_MMVQ_SHORT_ROWS] MMVQ of 2-8 columns for many short rows (e.g. the up projections of low-rank hyper-connections)
+// One warp reads a whole row, while mul_mat_vec_q leaves all but the first warp of a block idle.
+// The lanes and sums are those of mul_mat_vec_q, so the results are equal. Only for 2D src0 and src1 and an F32 dst.
+template <ggml_type type, int ncols_dst, int nwarps>
+static __global__ void mul_mat_vec_q_short_rows(
+        const void * vx_ptr, const void * vy_ptr, float * dst_ptr, const int blocks_per_row, const int nrows,
+        const int stride_row_x, const int stride_col_y, const int stride_col_dst) {
+    constexpr int qk        = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi        = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr       = get_vdr_mmvq(type);
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+    const void       * GGML_CUDA_RESTRICT vx  = vx_ptr;
+    const block_q8_1 * GGML_CUDA_RESTRICT y   = (const block_q8_1 *) vy_ptr;
+    float            * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    const int lane = threadIdx.x;
+    const int row  = blockIdx.x*nwarps + threadIdx.y;
+
+    ggml_cuda_pdl_sync();
+    if (row >= nrows) {
+        return;
+    }
+
+    const int kbx = lane / (qi/vdr);
+    const int kqs = vdr * (lane % (qi/vdr));
+
+    float tmp[ncols_dst] = { 0.0f };
+    if (kbx < blocks_per_row) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            tmp[j] = vec_dot_q_cuda(vx, &y[j*stride_col_y + kbx*(qk/QK8_1)], row*stride_row_x + kbx, kqs);
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        tmp[j] = warp_reduce_sum<warp_size, true>(tmp[j]);
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            dst[j*stride_col_dst + row] = tmp[j];
+        }
+    }
+}
+
+template <ggml_type type>
+static bool mmvq_has_short_rows(const int cc, const int ncols_x, const int nrows_x, const int ncols_dst) {
+    constexpr int lanes_per_block = ggml_cuda_type_traits<type>::qi/get_vdr_mmvq(type);
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_ADA_LOVELACE &&
+        ncols_x/ggml_cuda_type_traits<type>::qk*lanes_per_block <= 32 && nrows_x >= 1024 && ncols_dst >= 2;
+}
+
+template <typename F>
+static void mmvq_short_rows_switch_ncols(const int ncols_dst, F && f) {
+    switch (ncols_dst) {
+        case 2: f(std::integral_constant<int, 2>{}); break;
+        case 3: f(std::integral_constant<int, 3>{}); break;
+        case 4: f(std::integral_constant<int, 4>{}); break;
+        case 5: f(std::integral_constant<int, 5>{}); break;
+        case 6: f(std::integral_constant<int, 6>{}); break;
+        case 7: f(std::integral_constant<int, 7>{}); break;
+        case 8: f(std::integral_constant<int, 8>{}); break;
+        default: GGML_ABORT("fatal error");
+    }
+}
+
 // The small_k and halve_iters flags of the ncols_dst == 1 kernel, halve_iters not yet masked by can_halve_iters.
 template <ggml_type type>
 static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_parameter_table_id table_id, const int warp_size, const int ncols_x,
@@ -1473,6 +1542,19 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     const bool has_fusion = mmvq_has_fusion(fusion);
     GGML_ASSERT((ncols_dst == 1 || !has_fusion) && "fusion only supported for ncols_dst=1");
+
+    // [TAG_MMVQ_SHORT_ROWS]
+    if constexpr (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0) {
+        if (!has_ids && nchannels_dst == 1 && nsamples_dst == 1 && type_dst == GGML_TYPE_F32 && mmvq_has_short_rows<type>(cc, ncols_x, nrows_x, ncols_dst)) {
+            constexpr int nwarps = 8;
+            mmvq_short_rows_switch_ncols(ncols_dst, [&](auto n) {
+                ggml_cuda_kernel_launch(mul_mat_vec_q_short_rows<type, decltype(n)::value, nwarps>,
+                    ggml_cuda_kernel_launch_params(dim3((nrows_x + nwarps - 1)/nwarps), dim3(warp_size, nwarps), 0, stream),
+                    vx, vy, (float *) dst, ncols_x / ggml_cuda_type_traits<type>::qk, nrows_x, stride_row_x, stride_col_y, stride_col_dst);
+            });
+            return;
+        }
+    }
 
     // Avoid compiling a second GB10 kernel for types whose block width does not change.
     static constexpr bool can_halve_iters =

@@ -1071,7 +1071,9 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, gg
         // F32 MMF runs as TF32 at half the BF16 MMA rate, so F32 keeps the 8-column limit below cc 12.0 too (measured on an RTX 3090 Ti)
         const int64_t max_ncols = (blackwell || type_src0 == GGML_TYPE_F32) ? MMVF_MAX_BATCH_SIZE : 5;
         const int64_t max_k     = blackwell ? 6144 : 4096;
-        if (ne11 <= max_ncols && src0_ne[1]*ne11*256 <= nsm*std::min(src0_ne[0], max_k)) {
+        // twice that budget is faster for F32 on Ada Lovelace (measured on RTX 4090)
+        const int64_t budget = type_src0 == GGML_TYPE_F32 && cc == GGML_CUDA_CC_ADA_LOVELACE ? 2 : 1;
+        if (ne11 <= max_ncols && src0_ne[1]*ne11*256 <= budget*nsm*std::min(src0_ne[0], max_k)) {
             return true;
         }
     }
