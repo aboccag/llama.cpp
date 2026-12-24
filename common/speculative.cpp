@@ -1790,6 +1790,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
+            // stop where the whole draft up to a token is unlikely to be accepted: that token costs more than it brings
+            static const float cum_min  = getenv("LLAMA_SPEC_CUM_MIN")  ? (float) atof(getenv("LLAMA_SPEC_CUM_MIN"))  : 0.0f;
+            static const int   cum_step = getenv("LLAMA_SPEC_CUM_STEP") ? std::max(1, atoi(getenv("LLAMA_SPEC_CUM_STEP"))) : 1;
+            float p_cum = 1.0f;
+
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
@@ -1798,7 +1803,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
+                if (params.p_min > 0.0f || cum_min > 0.0f || sample) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1807,6 +1812,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         sum += probs[k];
                     }
                     if (1.0f / sum < params.p_min) {
+                        break;
+                    }
+                    p_cum /= sum;
+                    // the batch has i tokens without this one, keep to multiples of cum_step to have few batch sizes
+                    if (p_cum < cum_min && i % cum_step == 0) {
                         break;
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
