@@ -916,6 +916,7 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
         next_graph_eviction_time = time_now + 5'000'000;
         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
             if (it->first != first_node_ptr && time_now - it->second->last_used_time >= 10'000'000) {
+                n_graph_nodes_dropped += it->second->instances.empty() ? 0 : it->second->node_props.size();
                 it = cuda_graphs.erase(it);
             } else {
                 ++it;
@@ -929,6 +930,57 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
     }
     it->second->last_used_time = time_now;
     return it->second.get();
+}
+
+// device memory in bytes that new CUDA graphs must leave free, the buffers and the pools still need some later
+static size_t ggml_cuda_graph_mem_reserve() {
+    static const size_t reserve = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_MEM_RESERVE_MIB");
+        return (size_t) (env != nullptr ? std::max(0, atoi(env)) : 0) * 1024 * 1024;
+    }();
+    return reserve;
+}
+
+// The executables of the captured graphs take device memory. The driver does not give the memory of a destroyed one back,
+// it keeps it for the next ones. So when the free memory gets low, a new graph has to replace the ones that were not used for
+// the longest time. Returns false if there is not enough memory to capture the graph.
+bool ggml_backend_cuda_context::cuda_graph_make_room(const void * graph_key, size_t n_nodes) {
+    const size_t reserve = ggml_cuda_graph_mem_reserve();
+    if (reserve == 0) {
+        return true;
+    }
+    size_t free  = 0;
+    size_t total = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free, &total));
+    size_t n_drop = 0;
+
+    bool res = true;
+    while (free < reserve && n_graph_nodes_dropped < n_nodes) {
+        ggml_cuda_graph * oldest = nullptr;
+        for (const auto & [key, graph] : cuda_graphs) {
+            if (key != graph_key && !graph->instances.empty() && (oldest == nullptr || graph->last_used_time < oldest->last_used_time)) {
+                oldest = graph.get();
+            }
+        }
+        if (oldest == nullptr) {
+            // nothing left to replace, use up to half of the reserve
+            res = free >= reserve/2;
+            break;
+        }
+        if (n_drop++ == 0) {
+            // the memory of an executable that still runs is freed only later
+            CUDA_CHECK(cudaStreamSynchronize(stream()));
+        }
+        for (cudaGraphExec_t instance : oldest->instances) {
+            CUDA_CHECK(cudaGraphExecDestroy(instance));
+        }
+        oldest->instances.clear();
+        n_graph_nodes_dropped += oldest->node_props.size();
+    }
+    if (res) {
+        n_graph_nodes_dropped -= std::min(n_graph_nodes_dropped, n_nodes);
+    }
+    return res;
 }
 
 bool ggml_backend_cuda_context::any_cuda_graph_enabled() const {
@@ -3051,6 +3103,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 }
             }
         }
+    }
+
+    // an existing executable is updated in place, only a new one needs memory
+    if (use_cuda_graph && cuda_graph_update_required && cuda_ctx->cuda_graph(graph_key)->instances.empty() &&
+            !cuda_ctx->cuda_graph_make_room(graph_key, cgraph->n_nodes)) {
+        use_cuda_graph             = false;
+        cuda_graph_update_required = false;
     }
 #endif // USE_CUDA_GRAPH
 

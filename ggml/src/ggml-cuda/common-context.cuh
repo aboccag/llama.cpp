@@ -221,6 +221,7 @@ struct ggml_backend_cuda_context {
     std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
 
     int64_t next_graph_eviction_time = 0;
+    size_t  n_graph_nodes_dropped = 0; // nodes of the dropped graphs whose memory the driver keeps for new ones
     int64_t last_graph_use_time = 0;
 
     // defined in ggml-cuda.cu, which includes graph.cuh
@@ -232,6 +233,7 @@ struct ggml_backend_cuda_context {
 
     // Check if any CUDA graph has an instance for this context
     bool any_cuda_graph_has_instance() const;
+    bool cuda_graph_make_room(const void * graph_key, size_t n_nodes);
 #endif // USE_CUDA_GRAPH
 
     explicit ggml_backend_cuda_context(int device);
