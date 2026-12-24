@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# table des tokens sur le GPU ; brouillons : recopie par n-grammes, sinon DFlash2 (7 mots, coupe a 25 % de probabilite cumulee)
+exec "$(dirname "$0")/bin/llama-server" "$@" -ot "token_embd=CUDA0" -otd "token_embd=CUDA0" \
+  --spec-type ngram-mod,draft-dflash2 --spec-draft-n-max 7 --spec-ngram-mod-n-max 64 --spec-ngram-mod-n-min 8
