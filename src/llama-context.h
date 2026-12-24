@@ -509,6 +509,28 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // speculative decoding changes the size of the batches in every step. each kept graph has its own scheduler, a child that
+    // allocates in the same compute buffers, so going back to a size needs no new build
+    // sched, gf_res_prev and gf_res_prev_active are the ones of slot graph_slot_cur, slot 0 has the graphs of large batches
+    struct graph_slot {
+        ggml_backend_sched_ptr sched;
+        std::array<llm_graph_result_ptr, 2> res;
+        llm_graph_result * active = nullptr;
+        uint64_t t_used = 0;
+    };
+    std::vector<graph_slot> graph_slots;
+    size_t   graph_slot_cur   = 0;
+    size_t   graph_slots_max  = 0; // slots for small batches, 0 keeps only the last graph
+    uint64_t graph_slot_clock = 0;
+
+    void graph_slot_select(size_t i);
+    void graph_slot_pick(const llama_ubatch & ubatch, const llama_memory_context_i * mctx, llm_graph_type gtype);
+    void graph_slots_clear();
+
+    // for the scheduler of the next graph, see ggml_backend_sched_set_wait_event
+    ggml_backend_t       graph_wait_backend = nullptr;
+    ggml_backend_event_t graph_wait_event   = nullptr;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 

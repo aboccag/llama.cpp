@@ -1585,9 +1585,19 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
 
         auto & sampler = samplers[seq_id];
 
+        if (can_keep) {
+            llama_sampler_backend_restore_inputs(sampler, inputs.at(seq_id));
+        }
         if (sampler->iface->backend_set_input) {
             sampler->iface->backend_set_input(sampler);
         }
+    }
+}
+
+void llm_graph_input_sampling::save_inputs() {
+    can_keep = true;
+    for (const auto & [seq_id, sampler] : samplers) {
+        can_keep = llama_sampler_backend_save_inputs(sampler, inputs[seq_id]) && can_keep;
     }
 }
 
@@ -1625,6 +1635,8 @@ void llm_graph_result::set_max_nodes(int64_t max_nodes) {
 }
 
 void llm_graph_result::reset() {
+    can_keep = true;
+
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
@@ -4982,6 +4994,7 @@ void llm_graph_context::build_sampling() const {
     outs[0] = res->t_logits;
 
     auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
+    auto * inp_sampling_ptr = inp_sampling.get();
     res->add_input(std::move(inp_sampling));
 
     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
@@ -5072,6 +5085,11 @@ void llm_graph_context::build_sampling() const {
                 ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
             }
         }
+    }
+
+    inp_sampling_ptr->save_inputs();
+    if (!inp_sampling_ptr->can_keep) {
+        res->can_keep = false;
     }
 
     // TODO: Call backend_accept after all samplers have been applied.

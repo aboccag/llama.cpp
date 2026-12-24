@@ -870,7 +870,13 @@ public:
     void set_input(const llama_ubatch * ubatch) override;
     bool can_reuse(const llm_graph_params & params) override;
 
+    // call after the samplers were added to the graph, so that the graph can still be used when they are added to another one
+    void save_inputs();
+
     std::map<llama_seq_id, llama_sampler *> samplers;
+
+    std::map<llama_seq_id, std::vector<std::vector<ggml_tensor *>>> inputs;
+    bool can_keep = false; // the inputs of all samplers are in inputs
 };
 
 //
@@ -1067,6 +1073,7 @@ public:
     const std::vector<llm_graph_fused_node> & get_fused_nodes() const { return fused_nodes; }
 
     void set_params(const llm_graph_params & params);
+    const llm_graph_params & get_params() const { return params; }
 
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;
@@ -1088,6 +1095,9 @@ public:
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
+
+    // false: the graph has state that the next graph build replaces, so it cannot be kept next to another graph
+    bool can_keep = true;
 
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;

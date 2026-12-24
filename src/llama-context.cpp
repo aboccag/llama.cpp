@@ -512,6 +512,9 @@ llama_context::llama_context(
         for (auto & res : gf_res_prev) {
             res = std::make_unique<llm_graph_result>(max_nodes);
         }
+
+        const char * env = getenv("LLAMA_GRAPH_SLOTS");
+        graph_slots_max = env ? std::max(0, atoi(env)) : 0;
     }
 
     if (!hparams.vocab_only) {
@@ -703,6 +706,8 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    graph_slots_clear();
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -1045,6 +1050,7 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
+    graph_slots_clear();
     gf_res_prev_active = nullptr;
 
     gf_res_reserve->set_max_nodes(max_nodes);
@@ -1341,6 +1347,7 @@ bool llama_context::memory_update(bool optimize) {
 
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
+        graph_slots_clear();
         for (auto & res : gf_res_prev) {
             res->reset();
         }
@@ -2243,11 +2250,101 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+void llama_context::graph_slot_select(size_t i) {
+    if (i == graph_slot_cur) {
+        return;
+    }
+    for (const size_t k : { graph_slot_cur, i }) {
+        auto & slot = graph_slots.at(k);
+        std::swap(slot.sched,  sched);
+        std::swap(slot.res,    gf_res_prev);
+        std::swap(slot.active, gf_res_prev_active);
+    }
+    graph_slot_cur = i;
+}
+
+void llama_context::graph_slots_clear() {
+    if (graph_slots.empty()) {
+        return;
+    }
+    graph_slot_select(0);
+    graph_slots.resize(1);
+}
+
+void llama_context::graph_slot_pick(const llama_ubatch & ubatch, const llama_memory_context_i * mctx, llm_graph_type gtype) {
+    static constexpr uint32_t n_tokens_small = 16;
+
+    if (graph_slots_max == 0 || graph_reuse_disable || moe_cache || opt_ctx || cparams.pipeline_parallel || cparams.cb_eval ||
+            model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return;
+    }
+    if (graph_slots.empty()) {
+        graph_slots.resize(1);
+    }
+    if (ubatch.n_tokens > n_tokens_small) {
+        graph_slot_select(0);
+        return;
+    }
+
+    const size_t i_res   = n_outputs > 0;
+    const auto   gparams = graph_params(gf_res_prev[i_res].get(), ubatch, mctx, gtype);
+
+    size_t i_same = 0; // a graph for the same kind of batch that is out of date, e.g. the KV cache has grown
+    size_t i_old  = 0; // the one that was not used for the longest time
+    for (size_t i = 1; i < graph_slots.size(); ++i) {
+        const bool cur    = i == graph_slot_cur;
+        auto &     slot   = graph_slots[i];
+        auto *     res    = (cur ? gf_res_prev : slot.res)[i_res].get();
+        auto *     active = cur ? gf_res_prev_active : slot.active;
+        auto *     sch    = cur ? sched.get() : slot.sched.get();
+
+        if (active == res && active != nullptr) {
+            const auto & ub = res->get_params().ubatch;
+            if (ub.n_tokens == ubatch.n_tokens && !ub.token == !ubatch.token && !ub.embd_row == !ubatch.embd_row) {
+                if ((cur || res->can_keep) && ggml_backend_sched_can_reuse(sch) && res->can_reuse(gparams)) {
+                    graph_slot_select(i);
+                    graph_slots[i].t_used = ++graph_slot_clock;
+                    return;
+                }
+                i_same = i;
+            }
+        }
+        if (i_old == 0 || slot.t_used < graph_slots[i_old].t_used) {
+            i_old = i;
+        }
+    }
+
+    size_t i_new = i_same;
+    if (i_new == 0 && graph_slots.size() <= graph_slots_max) {
+        graph_slot slot;
+        slot.sched.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                    sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
+        ggml_backend_sched_set_copy_callback   (slot.sched.get(), sched_copy_experts,  this);
+        ggml_backend_sched_set_realloc_callback(slot.sched.get(), sched_graph_realloc, this);
+        for (auto & res : slot.res) {
+            res = std::make_unique<llm_graph_result>(graph_max_nodes());
+        }
+        i_new = graph_slots.size();
+        graph_slots.push_back(std::move(slot));
+    } else if (i_new == 0) {
+        i_new = i_old;
+    }
+    graph_slot_select(i_new);
+    graph_slots[i_new].t_used = ++graph_slot_clock;
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+
+    graph_slot_pick(ubatch, mctx, gtype);
+
+    if (graph_wait_event != nullptr) {
+        ggml_backend_sched_set_wait_event(sched.get(), graph_wait_backend, graph_wait_event);
+        graph_wait_event = nullptr;
     }
 
     auto * res = get_gf_res_prev();
@@ -2822,7 +2919,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             // with a small batch (spec-decode verify) the source is done soon: wait on the device, so that this graph is
             // queued while the source still computes. not for long prompts, see the layer input buffer above
             if (state_backend && !sched_child && n_tokens_all <= 64) {
-                ggml_backend_sched_set_wait_event(sched.get(), state_backend, state_src->ev_h_nextn_written.get());
+                graph_wait_backend = state_backend;
+                graph_wait_event   = state_src->ev_h_nextn_written.get();
             } else {
                 ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
             }
@@ -3561,6 +3659,7 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 
+    graph_slots_clear();
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results

@@ -8,6 +8,7 @@
 
 #include <array>
 #include <algorithm>
+#include <functional>
 #include <cassert>
 #include <cfloat>
 #include <chrono>
@@ -4379,4 +4380,36 @@ void llama_perf_sampler_reset(struct llama_sampler * chain) {
 
     ctx->t_sample_us = 0;
     ctx->n_sample    = 0;
+}
+
+// graph inputs of backend samplers
+
+static bool llama_sampler_backend_walk_inputs(
+        const llama_sampler * smpl, const std::function<void(llama_sampler_dist &)> & fn) {
+    if (smpl->iface == &llama_sampler_chain_i) {
+        for (const auto & entry : ((const llama_sampler_chain *) smpl->ctx)->samplers) {
+            if (!entry.is_backend) {
+                break;
+            }
+            if (!llama_sampler_backend_walk_inputs(entry.ptr, fn)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (smpl->iface == &llama_sampler_dist_i) {
+        fn(*(llama_sampler_dist *) smpl->ctx);
+        return true;
+    }
+    return smpl->iface->backend_set_input == nullptr || smpl->iface->backend_set_input == llama_sampler_empty_backend_set_input;
+}
+
+bool llama_sampler_backend_save_inputs(const llama_sampler * sampler, std::vector<std::vector<ggml_tensor *>> & inputs) {
+    inputs.clear();
+    return llama_sampler_backend_walk_inputs(sampler, [&](llama_sampler_dist & dist) { inputs.push_back(dist.inp_uniforms); });
+}
+
+void llama_sampler_backend_restore_inputs(llama_sampler * sampler, const std::vector<std::vector<ggml_tensor *>> & inputs) {
+    size_t i = 0;
+    llama_sampler_backend_walk_inputs(sampler, [&](llama_sampler_dist & dist) { dist.inp_uniforms = inputs.at(i++); });
 }
